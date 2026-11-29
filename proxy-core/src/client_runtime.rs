@@ -40,7 +40,7 @@ const FRESH_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 /// Timeout for the tunnel-level OPEN response on paths that are not retried.
 const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound for sending TLS close_notify / TCP FIN when tearing down a tunnel.
-const TUNNEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const TUNNEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// A warm attempt followed by one fresh dial. The dominant failure mode on a
 /// lossy path is a silently dead pooled tunnel, and a fresh dial recovers it.
 const CONNECT_ATTEMPTS: usize = 2;
@@ -595,14 +595,6 @@ struct ConnectFailure {
     rejected: bool,
 }
 
-fn transient(err: AppError) -> ConnectFailure {
-    ConnectFailure {
-        err,
-        retryable: true,
-        rejected: false,
-    }
-}
-
 /// Acquires a tunnel and opens a CONNECT stream on it.
 ///
 /// `fresh` skips the idle pool so a stale pooled tunnel cannot fail the whole
@@ -613,9 +605,14 @@ async fn open_connect_once(
     destination: &HostWithPort,
     fresh: bool,
 ) -> Result<(TunnelLease, String, u64, u64), ConnectFailure> {
-    // Allow enough time for stale-tunnel probing plus one cold dial so a pool
-    // holding expired idle tunnels is not cut off before falling back to cold.
-    let acquire_timeout = pool.acquire_budget();
+    // Allow enough time for stale-tunnel probing plus one cold dial on the
+    // initial acquire, while a fresh retry skips probing and only needs a single
+    // cold-dial budget.
+    let acquire_timeout = if fresh {
+        pool.fresh_acquire_budget()
+    } else {
+        pool.acquire_budget()
+    };
     let acquire_started = Instant::now();
     let mut tunnel = tokio::time::timeout(acquire_timeout, async {
         if fresh {
@@ -625,29 +622,41 @@ async fn open_connect_once(
         }
     })
     .await
-    .map_err(|_| {
-        transient(AppError::Boxed(format!(
+    .map_err(|_| ConnectFailure {
+        err: AppError::Boxed(format!(
             "acquire tunnel timed out after {}s (fresh={fresh})",
             acquire_timeout.as_secs()
-        )))
+        )),
+        // `pool.acquire()` already falls back to `acquire_fresh()`; retrying
+        // another cold dial when dialing itself failed only doubles latency.
+        retryable: false,
+        rejected: false,
     })?
-    .map_err(transient)?;
+    .map_err(|err| ConnectFailure {
+        err,
+        retryable: false,
+        rejected: false,
+    })?;
     let acquire_ms = acquire_started.elapsed().as_millis() as u64;
+    let from_pool = tunnel.from_pool();
 
     let open_started = Instant::now();
     if let Err(err) = write_open_connect(&mut tunnel, destination).await {
-        let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
-        return Err(transient(err));
+        return Err(ConnectFailure {
+            err,
+            retryable: from_pool,
+            rejected: false,
+        });
     }
 
-    let open_timeout = if fresh || !tunnel.from_pool() {
+    let open_timeout = if fresh || !from_pool {
         FRESH_OPEN_TIMEOUT
     } else {
         WARM_OPEN_TIMEOUT
     };
     match tokio::time::timeout(open_timeout, read_response_message(&mut tunnel)).await {
         Ok(Ok(message)) => {
-            if fresh && tunnel.from_pool() {
+            if fresh && from_pool {
                 debug!("fresh connect attempt unexpectedly used a pooled tunnel");
             }
             Ok((
@@ -658,9 +667,12 @@ async fn open_connect_once(
             ))
         }
         Ok(Err(err)) => {
-            let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
             if matches!(err, AppError::Io(_)) {
-                Err(transient(err))
+                Err(ConnectFailure {
+                    err,
+                    retryable: from_pool,
+                    rejected: false,
+                })
             } else {
                 Err(ConnectFailure {
                     err,
@@ -669,13 +681,14 @@ async fn open_connect_once(
                 })
             }
         }
-        Err(_) => {
-            let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
-            Err(transient(AppError::Boxed(format!(
+        Err(_) => Err(ConnectFailure {
+            err: AppError::Boxed(format!(
                 "tunnel CONNECT timed out after {}s (fresh={fresh})",
                 open_timeout.as_secs()
-            ))))
-        }
+            )),
+            retryable: from_pool,
+            rejected: false,
+        }),
     }
 }
 
@@ -729,7 +742,6 @@ async fn serve_udp_associate(
         let _ = server::Reply::error_reply(ReplyKind::HostUnreachable)
             .write_to(&mut tcp_stream)
             .await;
-        let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
         return Ok(());
     }
     match tokio::time::timeout(TUNNEL_OPEN_TIMEOUT, read_response(&mut tunnel)).await {
@@ -747,7 +759,6 @@ async fn serve_udp_associate(
             let _ = server::Reply::error_reply(ReplyKind::HostUnreachable)
                 .write_to(&mut tcp_stream)
                 .await;
-            let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
             return Ok(());
         }
     }
@@ -1127,5 +1138,78 @@ mod tests {
         client.read_exact(&mut reply).await.expect("read reply");
         assert_eq!(reply[0], 0x05);
         assert_eq!(reply[1], 0x01, "rejection must reply GeneralServerFailure");
+    }
+
+    #[tokio::test]
+    async fn empty_pool_cold_connect_eof_does_not_redial() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let mock_server = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let server_addr = mock_server.local_addr().expect("addr");
+        let connect_requests = Arc::new(AtomicUsize::new(0));
+        let connect_requests_task = connect_requests.clone();
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = mock_server.accept().await {
+                let reqs = connect_requests_task.clone();
+                tokio::spawn(async move {
+                    if crate::tunnel::server_handshake(&mut stream, "test-secret", false)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Ok(opcode) = crate::tunnel::read_opcode(&mut stream).await else {
+                        return;
+                    };
+                    if crate::tunnel::opcode_is_connect(opcode) {
+                        let _ = crate::tunnel::read_connect_target(&mut stream).await;
+                        reqs.fetch_add(1, Ordering::SeqCst);
+                        // Drop cold tunnel before sending OP_RESPONSE.
+                        drop(stream);
+                    }
+                });
+            }
+        });
+
+        let config = TunnelClientConfig {
+            server_addr: server_addr.to_string(),
+            shared_secret: "test-secret".to_string(),
+            client_id: "test-client".to_string(),
+            pool_size: 1,
+            connect_timeout_secs: 2,
+            heartbeat_interval_secs: 0,
+            heartbeat_timeout_secs: 1,
+        };
+        let pool = TunnelPool::new(&config, None).expect("build pool");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let socks_addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(socks_addr).await.expect("connect");
+        let (server_side, peer) = listener.accept().await.expect("accept");
+        let destination: HostWithPort = "127.0.0.1:9".parse().expect("destination");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_connect(server_side, peer, destination, &pool),
+        )
+        .await
+        .expect("serve_connect must not hang");
+        server_task.abort();
+
+        assert!(result.is_err());
+        assert_eq!(
+            connect_requests.load(Ordering::SeqCst),
+            1,
+            "failed cold tunnel from an empty pool must not redial"
+        );
+
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.expect("read reply");
+        assert_eq!(reply[0], 0x05);
+        assert_eq!(reply[1], 0x04, "transient failure must reply HostUnreachable");
     }
 }

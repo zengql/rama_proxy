@@ -691,6 +691,12 @@ impl TunnelPool {
             + IDLE_TUNNEL_PROBE_TIMEOUT * (MAX_STALE_TUNNELS_PER_ACQUIRE as u32 + 1)
     }
 
+    /// Upper bound for [`TunnelPool::acquire_fresh`], which skips idle probing
+    /// and performs a single cold dial bounded by `connect_timeout`.
+    pub fn fresh_acquire_budget(&self) -> Duration {
+        self.connect_timeout + Duration::from_secs(1)
+    }
+
     pub async fn acquire(&self) -> Result<TunnelLease, AppError> {
         self.wake_on_request();
         let mut stale_count = 0usize;
@@ -1022,18 +1028,43 @@ async fn connect_idle_tunnel(
     let tls_started = Instant::now();
     let (mut stream, tls_ms): (TunnelStream, u64) = match tls {
         Some(tls) => {
-            let result = tls.connector.connect(tls.server_name, stream).await;
+            let remaining = connect_timeout.saturating_sub(started.elapsed());
+            let result = tokio::time::timeout(
+                remaining,
+                tls.connector.connect(tls.server_name, stream),
+            )
+            .await;
             let elapsed_ms = tls_started.elapsed().as_millis() as u64;
-            let stream = result.map_err(|err| {
-                warn!(tunnel_id, purpose, stage = "tls", elapsed_ms, error = %err, "Rama tunnel setup failed");
-                AppError::Boxed(format!("tls connect failed: {err}"))
-            })?;
+            let stream = match result {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    warn!(tunnel_id, purpose, stage = "tls", elapsed_ms, error = %err, "Rama tunnel setup failed");
+                    return Err(AppError::Boxed(format!("tls connect failed: {err}")));
+                }
+                Err(_) => {
+                    let err = AppError::InvalidConfig(
+                        "client tunnel tls handshake timed out".to_string(),
+                    );
+                    warn!(tunnel_id, purpose, stage = "tls", elapsed_ms, error = %err, "Rama tunnel setup failed");
+                    return Err(err);
+                }
+            };
             (Box::new(stream), elapsed_ms)
         }
         None => (Box::new(stream), 0),
     };
     let auth_started = Instant::now();
-    let auth_result = client_handshake(&mut stream, shared_secret, client_id).await;
+    let remaining = connect_timeout.saturating_sub(started.elapsed());
+    let auth_result = tokio::time::timeout(
+        remaining,
+        client_handshake(&mut stream, shared_secret, client_id),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(AppError::InvalidConfig(
+            "client tunnel auth handshake timed out".to_string(),
+        ))
+    });
     let auth_ms = auth_started.elapsed().as_millis() as u64;
     auth_result.inspect_err(|err| {
         warn!(tunnel_id, purpose, stage = "auth", elapsed_ms = auth_ms, error = %err, "Rama tunnel setup failed");

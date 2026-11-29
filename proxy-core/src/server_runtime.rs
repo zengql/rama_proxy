@@ -42,7 +42,7 @@ mod upstream;
 const OUTBOUND_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECS: u64 = 10;
 const TCP_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
-const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const SLOW_TARGET_DIAL_MS: u64 = 500;
 const UDP_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 const UDP_SELECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
