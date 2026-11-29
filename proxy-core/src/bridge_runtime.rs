@@ -311,6 +311,24 @@ async fn handle_bridge_connection(
                 "bridge relay idle timeout reached"
             );
         }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            debug!(
+                connection_id,
+                rule = %label,
+                client = %peer,
+                target = %target,
+                upstream = %upstream_addr,
+                error = %err,
+                "bridge relay closed by peer"
+            );
+        }
         Err(err) => {
             warn!(
                 connection_id,
