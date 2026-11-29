@@ -83,6 +83,42 @@ pub struct ClientConfigFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeConfigFile {
+    #[serde(default)]
+    pub bridge: BridgeSettings,
+    #[serde(default)]
+    pub rules: Vec<BridgeRuleConfig>,
+    #[serde(default)]
+    pub log: LogConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeSettings {
+    #[serde(default = "default_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_tcp_keepalive_secs")]
+    pub tcp_keepalive_secs: u64,
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_outbound_ip_mode")]
+    pub outbound_ip_mode: String,
+    #[serde(default = "default_bridge_max_connections")]
+    pub max_connections: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeRuleConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    pub port: u16,
+    pub target: HostWithPort,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerTlsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -226,6 +262,28 @@ impl Default for ClientConfigFile {
             auth: LocalAuthConfig::default(),
             tls: ClientTlsConfig::default(),
             log: LogConfig::default(),
+        }
+    }
+}
+
+impl Default for BridgeConfigFile {
+    fn default() -> Self {
+        Self {
+            bridge: BridgeSettings::default(),
+            rules: Vec::new(),
+            log: LogConfig::default(),
+        }
+    }
+}
+
+impl Default for BridgeSettings {
+    fn default() -> Self {
+        Self {
+            connect_timeout_secs: default_connect_timeout_secs(),
+            tcp_keepalive_secs: default_tcp_keepalive_secs(),
+            idle_timeout_secs: 0,
+            outbound_ip_mode: default_outbound_ip_mode(),
+            max_connections: default_bridge_max_connections(),
         }
     }
 }
@@ -449,6 +507,59 @@ impl ClientConfigFile {
     }
 }
 
+impl BridgeConfigFile {
+    pub fn from_path(path: &Path) -> Result<Self, AppError> {
+        let content = fs::read_to_string(path)?;
+        let config = toml::from_str::<Self>(&content)?;
+        Ok(config)
+    }
+
+    pub fn write_default_to_path(path: &Path, force: bool) -> Result<(), AppError> {
+        write_default_template(path, force, default_bridge_template())
+    }
+
+    pub fn validate(&self) -> Result<(), AppError> {
+        validate_outbound_ip_mode(&self.bridge.outbound_ip_mode)?;
+        if self.bridge.connect_timeout_secs == 0 {
+            return Err(AppError::InvalidConfig(
+                "bridge.connect_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.bridge.max_connections == 0 {
+            return Err(AppError::InvalidConfig(
+                "bridge.max_connections must be greater than 0".to_string(),
+            ));
+        }
+        if self.rules.is_empty() {
+            return Err(AppError::InvalidConfig(
+                "bridge rules must not be empty".to_string(),
+            ));
+        }
+        let mut seen_binds = std::collections::HashSet::with_capacity(self.rules.len());
+        for (index, rule) in self.rules.iter().enumerate() {
+            let bind_field = format!("rules[{index}].bind");
+            validate_ip_bind(&rule.bind, &bind_field)?;
+            if rule.port == 0 {
+                return Err(AppError::InvalidConfig(format!(
+                    "rules[{index}].port must be greater than 0"
+                )));
+            }
+            if rule.target.port == 0 {
+                return Err(AppError::InvalidConfig(format!(
+                    "rules[{index}].target port must be greater than 0"
+                )));
+            }
+            let bind_addr = SocketAddr::new(IpAddr::from_str(&rule.bind).unwrap(), rule.port);
+            if !seen_binds.insert(bind_addr) {
+                return Err(AppError::InvalidConfig(format!(
+                    "duplicate bridge listener bind address: {bind_addr}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn validate_ip_bind(value: &str, field: &str) -> Result<(), AppError> {
     IpAddr::from_str(value).map_err(|_| {
         AppError::InvalidConfig(format!("{field} must be a valid IPv4 or IPv6 address"))
@@ -635,6 +746,10 @@ fn default_max_handshakes() -> usize {
     1024
 }
 
+fn default_bridge_max_connections() -> usize {
+    4096
+}
+
 fn default_server_udp_idle_timeout_secs() -> u64 {
     300
 }
@@ -732,6 +847,29 @@ ca_cert_path = ""
 insecure_skip_verify = false
 client_cert_path = ""
 client_key_path = ""
+
+[log]
+level = "info"
+format = "text"
+"#
+    .to_string()
+}
+
+fn default_bridge_template() -> String {
+    r#"# Pure TCP forwarding bridge config for rama-proxy.
+
+[bridge]
+connect_timeout_secs = 10
+tcp_keepalive_secs = 60
+idle_timeout_secs = 0
+outbound_ip_mode = "ipv4"
+max_connections = 4096
+
+[[rules]]
+name = "to-server-b"
+bind = "0.0.0.0"
+port = 19090
+target = "127.0.0.1:29090"
 
 [log]
 level = "info"

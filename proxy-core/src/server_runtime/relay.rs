@@ -11,7 +11,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-pub(super) async fn copy_with_idle_timeout<A, B>(
+pub(crate) async fn copy_with_idle_timeout<A, B>(
     stream: &mut A,
     upstream: &mut B,
     idle_timeout: Duration,

@@ -1,3 +1,4 @@
+mod bridge_runtime;
 mod cli;
 mod client_runtime;
 mod config;
@@ -18,9 +19,10 @@ use std::process::{Child, Command as ProcessCommand, Stdio};
 use clap::Parser;
 
 use crate::cli::{
-    Cli, ClientCommand, Command, HttpConnectProxyCommand, ModeAction, ServerCommand, UiCommand,
+    BridgeCommand, Cli, ClientCommand, Command, HttpConnectProxyCommand, ModeAction, ServerCommand,
+    UiCommand,
 };
-use crate::config::{ClientConfigFile, ServerConfigFile};
+use crate::config::{BridgeConfigFile, ClientConfigFile, ServerConfigFile};
 use crate::error::AppError;
 
 #[tokio::main]
@@ -30,6 +32,7 @@ async fn main() -> Result<(), AppError> {
     match cli.command {
         Command::Server(cmd) => handle_server(cmd).await,
         Command::Client(cmd) => handle_client(cmd).await,
+        Command::Bridge(cmd) => handle_bridge(cmd).await,
         Command::HttpConnectProxy(cmd) => handle_http_connect_proxy(cmd).await,
         Command::Ui(cmd) => handle_ui(cmd).await,
         Command::Version => {
@@ -135,6 +138,42 @@ async fn handle_http_connect_proxy(cmd: HttpConnectProxyCommand) -> Result<(), A
     config.validate()?;
     logging::init(&config.log.level)?;
     http_connect_runtime::run(config).await
+}
+
+async fn handle_bridge(cmd: BridgeCommand) -> Result<(), AppError> {
+    match cmd.action {
+        Some(ModeAction::Stop) => stop_daemon("bridge", &cmd.config),
+        Some(ModeAction::Init { output, force }) => {
+            let output = output.unwrap_or_else(|| cmd.config.clone());
+            BridgeConfigFile::write_default_to_path(&output, force)?;
+            println!("initialized bridge config: {}", output.display());
+            Ok(())
+        }
+        Some(ModeAction::Check { config }) => {
+            let path = config.unwrap_or(cmd.config);
+            let config = BridgeConfigFile::from_path(&path)?;
+            config.validate()?;
+            println!(
+                "bridge config valid: rules={}, outbound_ip_mode={}, max_connections={}",
+                config.rules.len(),
+                config.bridge.outbound_ip_mode,
+                config.bridge.max_connections
+            );
+            Ok(())
+        }
+        Some(ModeAction::Stats { .. }) => Err(AppError::InvalidConfig(
+            "bridge stats is not supported; use `rama-proxy server stats`".to_string(),
+        )),
+        None => {
+            if cmd.daemon {
+                return spawn_daemon("bridge", &cmd.config, &[]);
+            }
+            let config = BridgeConfigFile::from_path(&cmd.config)?;
+            config.validate()?;
+            logging::init(&config.log.level)?;
+            bridge_runtime::run(config).await
+        }
+    }
 }
 
 async fn handle_ui(cmd: UiCommand) -> Result<(), AppError> {
@@ -262,6 +301,7 @@ fn stop_all() -> Result<(), AppError> {
     for (mode, pid_file) in [
         ("server", config_dir.join("rama-proxy-server.pid")),
         ("client", config_dir.join("rama-proxy-client.pid")),
+        ("bridge", config_dir.join("rama-proxy-bridge.pid")),
         ("ui", config_dir.join("rama-proxy-ui.pid")),
     ] {
         match stop_pid_file(mode, &pid_file) {

@@ -36,7 +36,7 @@ use crate::{
 
 use std::time::{Duration, Instant};
 
-mod relay;
+pub(crate) mod relay;
 mod upstream;
 
 const OUTBOUND_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -104,7 +104,7 @@ pub async fn run(config: ServerConfigFile, stats_socket: PathBuf) -> Result<(), 
     }
 }
 
-async fn bind_listener(addr: SocketAddr) -> Result<TcpListener, AppError> {
+pub(crate) async fn bind_listener(addr: SocketAddr) -> Result<TcpListener, AppError> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
@@ -137,7 +137,7 @@ async fn accept_with_retry(
     }
 }
 
-fn is_retryable_accept_error(err: &std::io::Error) -> bool {
+pub(crate) fn is_retryable_accept_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
         std::io::ErrorKind::ConnectionAborted
@@ -147,7 +147,7 @@ fn is_retryable_accept_error(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(24) | Some(10024))
 }
 
-fn configure_tcp_stream(
+pub(crate) fn configure_tcp_stream(
     stream: &TcpStream,
     keepalive_secs: u64,
     connection_id: u64,
@@ -754,7 +754,7 @@ impl DnsResolver for TimedDnsResolver {
     }
 }
 
-fn build_outbound_extensions(mode: &str) -> Result<Extensions, AppError> {
+pub(crate) fn build_outbound_extensions(mode: &str) -> Result<Extensions, AppError> {
     let mut extensions = Extensions::default();
     let (connect_mode, dns_mode) = match mode {
         "dual" => (ConnectIpMode::Dual, DnsResolveIpMode::Dual),

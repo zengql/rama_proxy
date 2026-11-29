@@ -19,6 +19,8 @@ pub enum Command {
     Server(ServerCommand),
     /// Run or manage the local Clash-facing client.
     Client(ClientCommand),
+    /// Run or manage the pure TCP forwarding bridge.
+    Bridge(BridgeCommand),
     /// Run the internal HTTP CONNECT adapter.
     #[command(hide = true)]
     HttpConnectProxy(HttpConnectProxyCommand),
@@ -49,6 +51,17 @@ pub struct ClientCommand {
     #[command(subcommand)]
     pub action: Option<ModeAction>,
     #[arg(short = 'c', long, default_value = "config/client.toml")]
+    pub config: PathBuf,
+    /// Detach and run as a background daemon process.
+    #[arg(long, default_value_t = false)]
+    pub daemon: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BridgeCommand {
+    #[command(subcommand)]
+    pub action: Option<ModeAction>,
+    #[arg(short = 'c', long, default_value = "config/bridge.toml")]
     pub config: PathBuf,
     /// Detach and run as a background daemon process.
     #[arg(long, default_value_t = false)]
