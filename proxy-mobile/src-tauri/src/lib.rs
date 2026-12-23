@@ -31,13 +31,6 @@ const CA_CERT_FILE: &str = "ca.pem";
 const MAX_CA_CERT_BYTES: usize = 512 * 1024;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Keep the wake/Wi-Fi locks this long after the last byte transferred through the proxy.
-#[cfg(target_os = "android")]
-const TRAFFIC_LOCK_RELEASE_DELAY: Duration = Duration::from_secs(10);
-/// Re-send "active" this often so the Android-side 10 minute lock timeout never expires
-/// mid-traffic; leaves room for several failed bridge calls before the timeout.
-#[cfg(target_os = "android")]
-const TRAFFIC_LOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(2 * 60);
 
 const MAX_LOG_LINES: usize = 1_000;
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -375,8 +368,6 @@ struct ClientStatus {
     foreground_service_error: Option<String>,
     system_restarted: bool,
     battery_optimization_ignored: bool,
-    wake_lock_held: bool,
-    wifi_lock_held: bool,
     resume_pending: bool,
 }
 
@@ -432,8 +423,6 @@ struct ForegroundServiceStatus {
     restore_in_progress: bool,
     restore_error: Option<String>,
     battery_optimization_ignored: bool,
-    wake_lock_held: bool,
-    wifi_lock_held: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -514,14 +503,6 @@ async fn query_foreground_service_status(
             .map(ToOwned::to_owned),
         battery_optimization_ignored: value
             .get("batteryOptimizationIgnored")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        wake_lock_held: value
-            .get("wakeLockHeld")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        wifi_lock_held: value
-            .get("wifiLockHeld")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
     })
@@ -693,70 +674,6 @@ pub extern "system" fn Java_com_zqliang_ramaproxy_ProxyForegroundService_nativeN
     network_event_notify().notify_waiters();
 }
 
-/// Holds the Android wake/Wi-Fi locks only while proxied connections are actively
-/// transferring bytes, so the device may sleep when the proxy or HTTP keep-alive sockets are idle.
-/// Ends when the runtime drops its stats sender.
-#[cfg(target_os = "android")]
-async fn drive_traffic_locks(
-    app: Option<tauri::AppHandle>,
-    mut pool_stats: watch::Receiver<Option<TunnelPoolSnapshot>>,
-) {
-    // Lock state Kotlin last confirmed; `None` after a failed call, which forces a resend.
-    let mut confirmed = Some(false);
-    let mut last_sent = std::time::Instant::now();
-    while pool_stats.changed().await.is_ok() {
-        let now = std::time::Instant::now();
-        let want = pool_stats
-            .borrow_and_update()
-            .as_ref()
-            .and_then(|snapshot| snapshot.last_traffic_age_secs)
-            .is_some_and(|age_secs| age_secs < TRAFFIC_LOCK_RELEASE_DELAY.as_secs());
-        let refresh_due = want && now.duration_since(last_sent) >= TRAFFIC_LOCK_REFRESH_INTERVAL;
-        if confirmed == Some(want) && !refresh_due {
-            continue;
-        }
-        confirmed = set_traffic_locks(app.as_ref(), want).await.then_some(want);
-        last_sent = now;
-    }
-    // Runtime is gone (normal stop or abnormal exit): never leave the locks to the timeout.
-    if confirmed != Some(false) {
-        set_traffic_locks(app.as_ref(), false).await;
-    }
-}
-
-/// Asks the Android foreground service to hold or release the traffic locks; returns success.
-#[cfg(target_os = "android")]
-async fn set_traffic_locks(app: Option<&tauri::AppHandle>, active: bool) -> bool {
-    let result = if let Some(app) = app {
-        let handle = app.state::<ForegroundPluginHandle>().0.clone();
-        handle
-            .run_mobile_plugin_async::<serde_json::Value>(
-                "setTrafficActive",
-                serde_json::json!({ "active": active }),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    } else {
-        call_android_foreground_static(
-            "setTrafficActiveFromRust",
-            "(Z)V",
-            &[JValue::Bool(active as u8)],
-        )
-    };
-
-    match result {
-        Ok(()) => {
-            info!(active, "proxy traffic locks updated");
-            true
-        }
-        Err(err) => {
-            warn!(active, error = %err, "failed to update proxy traffic locks");
-            false
-        }
-    }
-}
-
 #[cfg(target_os = "android")]
 async fn wait_for_foreground_service(
     app: &tauri::AppHandle,
@@ -901,8 +818,6 @@ async fn status_from_state(state: &AppState, app: &tauri::AppHandle) -> ClientSt
         foreground_service_restoring,
         system_restarted,
         battery_optimization_ignored,
-        wake_lock_held,
-        wifi_lock_held,
         foreground_service_error,
     ) = match query_foreground_service_status(app).await {
         Ok(status) => (
@@ -910,11 +825,9 @@ async fn status_from_state(state: &AppState, app: &tauri::AppHandle) -> ClientSt
             status.restore_in_progress,
             status.system_restarted,
             status.battery_optimization_ignored,
-            status.wake_lock_held,
-            status.wifi_lock_held,
             stored_error.or(status.restore_error),
         ),
-        Err(err) => (false, false, false, false, false, false, Some(err)),
+        Err(err) => (false, false, false, false, Some(err)),
     };
 
     ClientStatus {
@@ -930,8 +843,6 @@ async fn status_from_state(state: &AppState, app: &tauri::AppHandle) -> ClientSt
         foreground_service_error,
         system_restarted,
         battery_optimization_ignored,
-        wake_lock_held,
-        wifi_lock_held,
         resume_pending: resume_pending(app),
     }
 }
@@ -1066,9 +977,6 @@ async fn start_runtime(
     let (pool_stats_tx, pool_stats_rx) = watch::channel::<Option<TunnelPoolSnapshot>>(None);
     let task_service = service.clone();
     let task_app = app.clone();
-
-    #[cfg(target_os = "android")]
-    tauri::async_runtime::spawn(drive_traffic_locks(app.clone(), pool_stats_rx.clone()));
 
     let network_events = network_event_notify().clone();
     let task = tauri::async_runtime::spawn(async move {

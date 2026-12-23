@@ -9,16 +9,10 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import app.tauri.annotation.Command
-import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
-
-@InvokeArg
-class TrafficActiveArgs {
-  var active: Boolean = false
-}
 
 @TauriPlugin
 class ProxyForegroundPlugin(private val activity: Activity) : Plugin(activity) {
@@ -59,17 +53,6 @@ class ProxyForegroundPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
-  fun setTrafficActive(invoke: Invoke) {
-    try {
-      val args = invoke.parseArgs(TrafficActiveArgs::class.java)
-      ProxyForegroundService.setTrafficActive(args.active)
-      invoke.resolve()
-    } catch (error: Exception) {
-      invoke.reject(error.message ?: "Failed to update proxy traffic locks")
-    }
-  }
-
-  @Command
   fun status(invoke: Invoke) {
     try {
       val result = JSObject()
@@ -78,8 +61,6 @@ class ProxyForegroundPlugin(private val activity: Activity) : Plugin(activity) {
       result.put("restoreInProgress", ProxyForegroundService.isRestoreInProgress)
       result.put("restoreError", ProxyForegroundService.restoreErrorMessage)
       result.put("batteryOptimizationIgnored", isIgnoringBatteryOptimizations())
-      result.put("wakeLockHeld", ProxyForegroundService.isWakeLockHeld)
-      result.put("wifiLockHeld", ProxyForegroundService.isWifiLockHeld)
       invoke.resolve(result)
     } catch (error: Exception) {
       invoke.reject(error.message ?: "Failed to query foreground service status")

@@ -11,8 +11,6 @@ import android.os.Build
 import android.os.IBinder
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.wifi.WifiManager
-import android.os.PowerManager
 import android.util.Log
 import java.io.File
 
@@ -20,10 +18,7 @@ class ProxyForegroundService : Service() {
   private external fun nativeRuntimeBridge(dataDir: String, restore: Boolean): Boolean
   private external fun nativeNotifyNetworkAvailable()
 
-  private var wakeLock: PowerManager.WakeLock? = null
-  private var wifiLock: WifiManager.WifiLock? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
-  // Written on the main thread, read from the plugin bridge thread in setTrafficActive().
   @Volatile
   private var systemRestartPending: Boolean = false
 
@@ -65,15 +60,7 @@ class ProxyForegroundService : Service() {
       startForeground(NOTIFICATION_ID, notification)
     }
 
-    // Locks are no longer held for the whole service lifetime. They follow
-    // proxy traffic so the device can sleep while the proxy is idle.
-    applyTrafficLocks(trafficActive && !systemRestartPending)
-    updateRunning(
-      true,
-      systemRestartPending,
-      wakeLock?.isHeld == true,
-      wifiLock?.isHeld == true
-    )
+    updateRunning(true, systemRestartPending)
 
     if (systemRestart) {
       scheduleRuntimeRestore()
@@ -90,12 +77,7 @@ class ProxyForegroundService : Service() {
       restoreInProgress = false
       restoreError = "Automatic resume marker is missing; open Rama Proxy to start the proxy again"
       systemRestartPending = true
-      updateRunning(
-        true,
-        true,
-        wakeLock?.isHeld == true,
-        wifiLock?.isHeld == true
-      )
+      updateRunning(true, true)
       updateNotificationIfNeeded()
       Log.w(TAG, "automatic resume marker is missing at ${marker.absolutePath}")
       return
@@ -116,12 +98,7 @@ class ProxyForegroundService : Service() {
       if (restoreError == null) {
         restoreError = "Unable to schedule native runtime restore"
       }
-      updateRunning(
-        true,
-        true,
-        wakeLock?.isHeld == true,
-        wifiLock?.isHeld == true
-      )
+      updateRunning(true, true)
       updateNotificationIfNeeded()
       Log.w(TAG, restoreError ?: "Unable to schedule native runtime restore")
     }
@@ -146,64 +123,12 @@ class ProxyForegroundService : Service() {
     manager.notify(NOTIFICATION_ID, buildNotification())
   }
 
-  @Synchronized
-  private fun applyTrafficLocks(active: Boolean) {
-    if (active) {
-      val lock = wakeLock ?: (getSystemService(POWER_SERVICE) as PowerManager)
-        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:rama-proxy")
-        .apply { setReferenceCounted(false) }
-        .also { wakeLock = it }
-      val wasHeld = lock.isHeld
-      // Re-acquiring a non reference counted lock resets the safety timeout.
-      lock.acquire(WAKE_LOCK_TIMEOUT_MS)
-      if (!wasHeld) Log.i(TAG, "partial wake lock acquired for proxy traffic")
-
-      if (wifiLock == null) {
-        val wifiManager = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
-        // Use WIFI_MODE_FULL_HIGH_PERF instead of WIFI_MODE_FULL_LOW_LATENCY:
-        // LOW_LATENCY completely disables Wi-Fi power saving (DTIM/PSM) for real-time gaming,
-        // causing severe radio battery drain during data collection.
-        @Suppress("DEPRECATION")
-        val lockMode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        wifiLock = wifiManager
-          ?.createWifiLock(lockMode, "$packageName:rama-proxy-wifi")
-          ?.apply { setReferenceCounted(false) }
-      }
-      wifiLock?.let { wifi ->
-        if (!wifi.isHeld) {
-          wifi.acquire()
-          Log.i(TAG, "wifi lock acquired for proxy traffic")
-        }
-      }
-    } else {
-      wakeLock?.let { lock ->
-        if (lock.isHeld) {
-          lock.release()
-          Log.i(TAG, "partial wake lock released; proxy is idle")
-        }
-      }
-      wifiLock?.let { wifi ->
-        if (wifi.isHeld) {
-          wifi.release()
-          Log.i(TAG, "wifi lock released; proxy is idle")
-        }
-      }
-    }
-    // Only lock flags here; service running/restart state is owned by onStartCommand/onDestroy.
-    wakeLockActive = wakeLock?.isHeld == true
-    wifiLockActive = wifiLock?.isHeld == true
-  }
-
   override fun onDestroy() {
     unregisterNetworkCallback()
     instance = null
-    trafficActive = false
     restoreInProgress = false
-    applyTrafficLocks(false)
-    updateRunning(false, false, false, false)
+    updateRunning(false, false)
     Log.i(TAG, "foreground service onDestroy")
-    wakeLock = null
-    wifiLock = null
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       stopForeground(STOP_FOREGROUND_REMOVE)
     } else {
@@ -312,14 +237,9 @@ class ProxyForegroundService : Service() {
     private const val CHANNEL_ID = "rama_proxy_local_socks5"
     private const val NOTIFICATION_ID = 2001
     private const val RESUME_MARKER_FILE = "resume.intent"
-    // Safety net: Rust refreshes the lock well before this while traffic continues.
-    private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
 
     @Volatile
     private var instance: ProxyForegroundService? = null
-
-    @Volatile
-    private var trafficActive: Boolean = false
 
     @Volatile
     private var nativeLoaded: Boolean = false
@@ -330,35 +250,15 @@ class ProxyForegroundService : Service() {
     @Volatile
     private var restoreError: String? = null
 
-    /** Called by the plugin when Rust reports proxy traffic starting or stopping. */
-    fun setTrafficActive(active: Boolean) {
-      trafficActive = active
-      instance?.let { service ->
-        service.applyTrafficLocks(active && !service.systemRestartPending)
-      }
-    }
-
-    @JvmStatic
-    fun setTrafficActiveFromRust(active: Boolean) {
-      setTrafficActive(active)
-    }
-
     @JvmStatic
     fun onRuntimeStoppedFromRust() {
-      trafficActive = false
       val service = instance
       if (service == null) {
-        updateRunning(false, false, false, false)
+        updateRunning(false, false)
         return
       }
       service.systemRestartPending = true
-      service.applyTrafficLocks(false)
-      updateRunning(
-        true,
-        true,
-        service.wakeLock?.isHeld == true,
-        service.wifiLock?.isHeld == true
-      )
+      updateRunning(true, true)
       service.updateNotificationIfNeeded()
     }
 
@@ -371,19 +271,12 @@ class ProxyForegroundService : Service() {
 
       val service = instance
       if (service == null) {
-        updateRunning(false, false, false, false)
+        updateRunning(false, false)
         return
       }
 
       service.systemRestartPending = !success
-      if (!success) trafficActive = false
-      service.applyTrafficLocks(trafficActive && !service.systemRestartPending)
-      updateRunning(
-        true,
-        !success,
-        service.wakeLock?.isHeld == true,
-        service.wifiLock?.isHeld == true
-      )
+      updateRunning(true, !success)
       service.updateNotificationIfNeeded()
     }
 
@@ -393,23 +286,11 @@ class ProxyForegroundService : Service() {
     @Volatile
     private var restartedBySystem: Boolean = false
 
-    @Volatile
-    private var wakeLockActive: Boolean = false
-
-    @Volatile
-    private var wifiLockActive: Boolean = false
-
     val isRunning: Boolean
       get() = running
 
     val isSystemRestarted: Boolean
       get() = restartedBySystem
-
-    val isWakeLockHeld: Boolean
-      get() = wakeLockActive
-
-    val isWifiLockHeld: Boolean
-      get() = wifiLockActive
 
     val isRestoreInProgress: Boolean
       get() = restoreInProgress
@@ -419,14 +300,10 @@ class ProxyForegroundService : Service() {
 
     internal fun updateRunning(
       value: Boolean,
-      systemRestarted: Boolean,
-      wakeLockHeld: Boolean,
-      wifiLockHeld: Boolean
+      systemRestarted: Boolean
     ) {
       running = value
       restartedBySystem = systemRestarted
-      wakeLockActive = wakeLockHeld
-      wifiLockActive = wifiLockHeld
     }
   }
 }

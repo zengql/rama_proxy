@@ -44,8 +44,6 @@
     foregroundServiceRestoring: boolean;
     systemRestarted: boolean;
     batteryOptimizationIgnored: boolean;
-    wakeLockHeld: boolean;
-    wifiLockHeld: boolean;
     resumePending: boolean;
   };
 
@@ -87,8 +85,6 @@
     foregroundServiceRestoring: false,
     systemRestarted: false,
     batteryOptimizationIgnored: false,
-    wakeLockHeld: false,
-    wifiLockHeld: false,
     resumePending: false
   });
   let logs = $state<LogRecord[]>([]);
@@ -720,7 +716,7 @@
 
       {#if status.processId}
         <p class="service-note">
-          PID {status.processId} · WakeLock {status.wakeLockHeld ? "已持有" : "未持有"} · Wi-Fi Lock {status.wifiLockHeld ? "已持有" : "未持有"}（仅在实际转发字节时持有，空闲连接与无流量时允许睡眠）
+          PID {status.processId} · 已不再持有 WakeLock / Wi-Fi Lock，依靠前台服务与系统电池白名单保活，息屏时允许设备正常休眠。
         </p>
       {/if}
 
@@ -737,7 +733,7 @@
             : '允许后台运行 / 忽略电池优化'}
       </button>
       <p class="service-note">
-        WakeLock、Wi-Fi Lock 和非 VPN 前台服务只能降低被系统终止的概率。小米、华为、OPPO、vivo 等设备仍需在厂商设置中允许自启动和后台运行。
+        非 VPN 前台服务与忽略电池优化只能降低被系统终止的概率。小米、华为、OPPO、vivo 等设备仍需在厂商设置中允许自启动和后台运行，避免息屏后无法走本地代理。
       </p>
     </section>
 
@@ -792,7 +788,7 @@
         <span class="fact-icon">◷</span>
         <div>
           <strong>后台运行限制</strong>
-          <p>使用非 VPN 前台服务和 WakeLock 保持运行，但厂商极端省电策略仍可能终止服务。</p>
+          <p>使用非 VPN 前台服务保持监听，不申请 WakeLock；厂商极端省电策略仍可能终止服务。</p>
         </div>
       </div>
     </section>
