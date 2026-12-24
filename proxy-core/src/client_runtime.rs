@@ -144,8 +144,6 @@ pub async fn run_with_shutdown_ready_pool_stats_and_network_events(
                 notified.as_mut().enable();
 
                 let snapshot = pool.snapshot().await;
-                let is_active = snapshot.active > 0;
-                let has_recent_traffic = snapshot.last_traffic_age_secs.is_some_and(|age| age < 12);
                 let has_backoff = snapshot.next_refill_allowed_in_secs.is_some();
                 sender.send_if_modified(|current| {
                     if current.as_ref() != Some(&snapshot) {
@@ -155,27 +153,16 @@ pub async fn run_with_shutdown_ready_pool_stats_and_network_events(
                         false
                     }
                 });
-                // Event-driven wakeup on tunnel state changes, with a low-power fallback timer:
-                // - 2s while traffic is actively flowing or cooling down (10s lock window)
-                // - 5s during refill backoff so countdown UI updates
-                // - None (purely event-driven) once idle so the runtime stays dormant
-                let interval = if is_active || has_recent_traffic {
-                    Some(Duration::from_secs(2))
-                } else if has_backoff {
-                    Some(Duration::from_secs(5))
+                // Purely event-driven on tunnel state changes so open idle connections
+                // do not wake the runtime every 2s. Only keep a 5s timer during refill
+                // backoff so countdown UI updates.
+                if has_backoff {
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
                 } else {
-                    None
-                };
-                match interval {
-                    Some(interval) => {
-                        tokio::select! {
-                            _ = &mut notified => {}
-                            _ = tokio::time::sleep(interval) => {}
-                        }
-                    }
-                    None => {
-                        notified.await;
-                    }
+                    notified.await;
                 }
             }
         })
