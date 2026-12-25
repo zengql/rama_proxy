@@ -45,6 +45,59 @@ async fn connect_target(client: &mut TcpStream, config: &ServerConfigFile, addr:
 }
 
 #[tokio::test]
+async fn heartbeat_closes_only_unacknowledged_tracked_tunnels() {
+    timeout(TEST_TIMEOUT, async {
+        let mut config = ServerConfigFile::default();
+        config.server.heartbeat_interval_secs = 1;
+        let stats = ServerStatsRegistry::new();
+        let (id, _) = stats.register_connection("heartbeat".into()).await;
+        let (lost, close) = stats.register_connection("lost".into()).await;
+        let (active, kept) = stats.register_connection("active".into()).await;
+        let (legacy, _) = stats.register_connection("legacy".into()).await;
+        let (foreign, _) = stats.register_connection("other".into()).await;
+        stats.set_client_id(lost, "phone".into(), true).await;
+        stats.set_client_id(active, "phone".into(), true).await;
+        stats.set_client_id(legacy, "phone".into(), false).await;
+        stats.set_client_id(foreign, "other".into(), true).await;
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 1234));
+        let control =
+            serve_heartbeat_control(&mut server, peer, "phone".into(), &config, &stats, id, true);
+        let check = async {
+            client.write_u64(1).await.unwrap();
+            assert_eq!(client.read_u64().await.unwrap(), 1);
+            for round in 0..2 {
+                let (_, mut ids) = read_heartbeat(&mut client).await.unwrap();
+                ids.sort_unstable();
+                assert_eq!(ids, [lost, active]);
+                if round == 1 {
+                    assert!(
+                        timeout(Duration::from_millis(20), close.notified())
+                            .await
+                            .is_err()
+                    );
+                }
+                crate::tunnel::write_heartbeat_ack(&mut client, &[active])
+                    .await
+                    .unwrap();
+            }
+            close.notified().await;
+            assert!(
+                timeout(Duration::from_millis(20), kept.notified())
+                    .await
+                    .is_err()
+            );
+        };
+        tokio::select! {
+            result = control => panic!("unexpected heartbeat exit: {result:?}"),
+            () = check => {}
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn tcp_tunnel_relays_response_after_client_half_close() {
     timeout(TEST_TIMEOUT, async {
         let stats = ServerStatsRegistry::new();

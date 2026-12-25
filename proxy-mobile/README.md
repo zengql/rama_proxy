@@ -209,6 +209,18 @@ SHA-256：F977ED29F184A58B72E45ACFDB461B49A2434325A26342AA212246B3DCDA5D56
 
 `universal` 包含全部四种 ABI，因此体积明显更大。日常真机安装优先使用 `arm64`，模拟器通常使用 `x86_64`。
 
+## 隧道与心跳
+
+停止代理后，在“高级选项”中修改并保存配置。Android 自动恢复读取上次保存的配置。旧配置缺失的字段使用默认值。
+
+| 设置 | 默认值 | 作用 |
+|---|---:|---|
+| 连接回收空闲时间 | 180 秒 | 每条 TCP、UDP 会话从最后一次业务收发计时，备用隧道从创建时计时。服务端也有独立上限，TCP 和备用隧道为 180 秒，UDP 默认 300 秒。 |
+| 心跳检测间隔 | 60 秒 | V3 服务端采用两端配置中较长的间隔。客户端应设为不低于服务端的间隔。 |
+| 心跳额外保留时间 | 300 秒 | 最后一条业务和备用隧道都关闭后开始计时，至少覆盖两个心跳周期。新请求会取消倒计时。 |
+
+每台设备使用独立且稳定的客户端 ID。V3 双方使用服务端分配的隧道 ID 对账，同一条隧道连续两轮只在一端存在时，由持有方关闭。建议先升级服务端。新客户端连接 V2 服务端时首次探测可能产生一次版本不支持日志，随后回退到 V2。旧协议由服务端决定心跳间隔，仅支持原有心跳。
+
 ## UDP ASSOCIATE
 
 UDP 在界面的“高级选项”中配置：
@@ -295,12 +307,12 @@ $adb = 'D:\resp\android\platform-tools\adb.exe'
 & $adb logcat -v time -s RamaProxy:I *:S
 ```
 
-TCP 连接池与 `UDP ASSOCIATE` 相互独立。即使 UDP 关闭，启动 SOCKS5 后也应出现以下日志并预热到 `poolSize` 的连接：
+TCP 和 UDP 共用备用隧道。启动后等待首次 SOCKS5 请求，收到请求才根据缺口补池。预期日志如下。
 
 ```text
 warm tunnel pool below target; scheduling refill
 starting idle tunnel creation
-fresh tunnel connection is ready
+Rama tunnel ready
 idle tunnel added to pool
 heartbeat tunnel snapshot received
 ```
@@ -314,7 +326,7 @@ tunnel handshake failed
 tls connect failed
 ```
 
-开启 UDP 后连接池出现，不代表 UDP 是 TCP 连接池的前提；更可能是这次操作触发了保存/重启，使之前未成功的预热重新执行。应以客户端连接池状态和服务端 `heartbeat tunnel snapshot sent` 中的 `tunnel_count` 为准。
+业务和备用隧道都已关闭时，服务端的 `heartbeat tunnel snapshot sent` 可显示 `tunnel_count=0`。心跳保留时间结束后，日志出现 `entering dormant state`。
 
 ## 后台运行与睡眠
 
@@ -324,12 +336,12 @@ tls connect failed
 - `START_STICKY`，进程被系统终止后允许 Android 重新创建 Kotlin 前台服务；当服务收到空 `intent` 时，会加载 native 库并通过 JNI 自动恢复 Rust SOCKS5。
 - 自动恢复读取应用数据目录中的 `resume.intent`、`client.toml` 和 `rama-proxy.log`。恢复期间界面显示“恢复中”，失败时通过 `restoreError` 显示原因。
 - Tauri 启动与 JNI 恢复共享同一份 Rust runtime 状态，并串行执行，避免重复绑定本地端口。
-- `PARTIAL_WAKE_LOCK` 与 `WIFI_MODE_FULL_HIGH_PERF` Wi-Fi Lock **按实际字节流量持有**：有代理流量读写时申请，最近一次字节传输结束 10 秒后释放；空闲连接（如 HTTP keep-alive 连接池）无数据流动时也会释放锁并允许手机睡眠，且超过 3 分钟无流量的空闲 TCP 代理连接会自动回收。
-- **深度空闲单隧道常驻热备与网络切换秒级重连**：移动端默认关闭冗余的 60 秒独立心跳通道；无流量超过 3 分钟后连接池自动收缩为 **1 条已验证的在线热备隧道**（每 10 分钟低频保活一次，新请求到来时立即复用并扩容回 `poolSize`），并通过 Android `ConnectivityManager.NetworkCallback` 监听 Wi-Fi / 5G 网络切换与唤醒事件立即探测补池。既消除系统“后台频繁刷新（Frequently refreshes in the background）”的高耗电告警，又确保代理时刻有可用网络连接。
+- WebView 退到后台时暂停定时器，当前版本不申请 WakeLock 或 Wi-Fi Lock。
+- 仅独立心跳通道周期性对账。普通隧道不主动发 PING，切网时只清除补池退避。空闲回收后等待新请求才补池。
 - 通知渠道和电池优化豁免入口。必须加入电池优化白名单，否则 Doze 下后台网络会被切断。
-- 睡眠后首个请求会先探测空闲隧道，失效则重建，可能多一些延迟。
+- 复用时直接发送 TCP CONNECT 或 UDP ASSOCIATE。备用隧道在建连阶段发生 I/O 错误或超时时，改用新隧道重试一次。服务端明确拒绝的请求和已发送的业务数据均不重放。
 
-界面中 `WakeLock 未持有` 在空闲时属于正常状态。细节见 [项目注意事项与运维手册](../docs/PROJECT-NOTES.md) 第 5 节。
+细节见 [项目注意事项与运维手册](../docs/PROJECT-NOTES.md) 第 5 节。
 
 恢复相关状态：
 
@@ -350,8 +362,8 @@ $adb = 'D:\resp\android\platform-tools\adb.exe'
 
 - 没有 PID：进程已被 Android 或厂商电源策略杀死，已有 TCP 连接必然全部断开。
 - 有 PID、没有前台服务：前台服务生命周期异常，需要结合 logcat 检查。
-- PID 和前台服务都在、连接池为 0：查看 `lastRefillError` 和 `consecutiveFailures`，通常是网络切换、TLS 或上游不可达。
-- 连接池存在但服务端连接消失：检查移动网络/Wi-Fi 切换，以及上游 NAT 的空闲超时；客户端会定期探测空闲隧道并补池。
+- PID 和前台服务都在、连接池为 0 时，先确认是否已空闲回收。新请求后仍未建连，再查看 `lastRefillError` 和 `consecutiveFailures`。
+- 连接池存在但服务端连接消失：检查移动网络/Wi-Fi 切换，以及上游 NAT 的空闲超时；连接 ID 由心跳统一核对，新请求到达时按需补池。
 
 `START_STICKY` 重建前台服务时，Service 会在 `intent == null` 的情况下通过 JNI 自动恢复 Rust SOCKS5；自动恢复期间界面显示“恢复中”，失败时显示 `restoreError`。打开应用或回到前台仍会基于 `resume.intent` 做兜底恢复。若系统强制停止应用、彻底禁止服务重建或厂商持续杀进程，仍需在系统后台策略中放行应用，或手动打开应用恢复代理。
 

@@ -8,6 +8,9 @@
     clientId: string;
     socks5Port: number;
     poolSize: number;
+    tunnelIdleSecs: number;
+    heartbeatIntervalSecs: number;
+    heartbeatGraceSecs: number;
     udpEnabled: boolean;
     tlsEnabled: boolean;
     tlsServerName: string;
@@ -65,6 +68,9 @@
     clientId: '',
     socks5Port: 1080,
     poolSize: 4,
+    tunnelIdleSecs: 180,
+    heartbeatIntervalSecs: 60,
+    heartbeatGraceSecs: 300,
     udpEnabled: false,
     tlsEnabled: false,
     tlsServerName: '',
@@ -167,10 +173,20 @@
   }
 
   function normalizedSettings(): ClientSettings {
+    const timers = [settings.tunnelIdleSecs, settings.heartbeatIntervalSecs, settings.heartbeatGraceSecs];
+    if (!timers.every(value => Number.isSafeInteger(value) && value > 0)) {
+      throw new Error('检测间隔、空闲时间和心跳保留时间必须为正整数秒。');
+    }
+    if (settings.heartbeatGraceSecs < 2 * settings.heartbeatIntervalSecs) {
+      throw new Error('心跳额外保留时间至少要覆盖两个心跳检测间隔。');
+    }
     return {
       ...settings,
       socks5Port: Number(settings.socks5Port),
-      poolSize: Number(settings.poolSize)
+      poolSize: Number(settings.poolSize),
+      tunnelIdleSecs: Number(settings.tunnelIdleSecs),
+      heartbeatIntervalSecs: Number(settings.heartbeatIntervalSecs),
+      heartbeatGraceSecs: Number(settings.heartbeatGraceSecs)
     };
   }
 
@@ -521,10 +537,26 @@
 
       {#if advancedOpen}
         <fieldset disabled={status.running || busy || loading || certificateBusy}>
+          <label>
+            <span>连接回收空闲时间（秒）</span>
+            <input bind:value={settings.tunnelIdleSecs} type="number" min="1" step="1" />
+            <small>TCP、UDP 和备用隧道分别计时，不主动探测。新请求到达时才补池。</small>
+          </label>
+          <label>
+            <span>心跳检测间隔（秒）</span>
+            <input bind:value={settings.heartbeatIntervalSecs} type="number" min="1" step="1" />
+            <small>独立对账通道。请设为服务端心跳间隔或更长，服务端默认 60 秒。</small>
+          </label>
+          <label>
+            <span>心跳额外保留时间（秒）</span>
+            <input bind:value={settings.heartbeatGraceSecs} type="number" min={2 * settings.heartbeatIntervalSecs} step="1" />
+            <small>最后一条隧道关闭后继续对账，至少保留两个心跳周期。</small>
+          </label>
+
           <label class="switch-row">
             <span>
               <strong>UDP ASSOCIATE</strong>
-              <small>开启后支持 SOCKS5 UDP ASSOCIATE；不会影响 TCP 连接池。</small>
+              <small>UDP 与 TCP 共用备用隧道，空闲时间独立计算。</small>
             </span>
             <input bind:checked={settings.udpEnabled} type="checkbox" />
           </label>
@@ -624,7 +656,7 @@
           <div class="metric">
             <span>检查中</span>
             <strong>{poolStats.inspectingIdle}</strong>
-            <small>正在验证空闲隧道</small>
+            <small>正在检查空闲期限</small>
           </div>
           <div class="metric">
             <span>建连中</span>
@@ -648,7 +680,7 @@
                 ? '0'
                 : poolStats.nextRefillAllowedInSecs}
             </strong>
-            <small>{poolStats.nextRefillAllowedInSecs === null ? '当前可补池' : '秒后重试'}</small>
+            <small>{poolStats.nextRefillAllowedInSecs === null ? '新请求可补池' : '秒后新请求可补池'}</small>
           </div>
           <div class="metric">
             <span>Created</span>
@@ -672,7 +704,7 @@
           </div>
         </div>
         {#if poolStats.consecutiveFailures > 0}
-          <p class="pool-warning">连接池正在退避重试，请查看下方日志中的 <code>failed to create idle tunnel</code>。</p>
+          <p class="pool-warning">补池失败，冷却结束后由新请求重试。请查看下方日志中的 <code>failed to create idle tunnel</code>。</p>
         {/if}
         {#if poolStats.lastRefillError}
           <p class="pool-warning">Last refill error: <code>{poolStats.lastRefillError}</code></p>

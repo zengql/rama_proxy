@@ -10,7 +10,7 @@ use rama::{
     utils::str::NonEmptyStr,
 };
 use tokio::{
-    io::{AsyncWriteExt, copy_bidirectional},
+    io::AsyncWriteExt,
     net::{TcpStream, UdpSocket},
 };
 use tracing::{debug, info, warn};
@@ -23,8 +23,8 @@ use crate::{
     tunnel::{
         TunnelLease, TunnelPool, TunnelPoolSnapshot, opcode_is_close, opcode_is_ping,
         opcode_is_pong, opcode_is_udp_packet, read_opcode, read_response, read_response_message,
-        read_udp_packet, resolve_client_id, run_heartbeat, write_close, write_open_connect,
-        write_open_udp, write_ping, write_pong, write_udp_packet,
+        read_udp_packet, run_heartbeat, write_close, write_open_connect, write_open_udp,
+        write_pong, write_udp_packet,
     },
 };
 
@@ -37,16 +37,13 @@ const WARM_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 /// outbound dial budget (`OUTBOUND_CONNECT_TIMEOUT`, 5s by default), otherwise a
 /// slow but working target is reported as a failure.
 const FRESH_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
-/// Timeout for the tunnel-level OPEN response on paths that are not retried.
+/// Time budget for each UDP ASSOCIATE handshake.
 const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound for sending TLS close_notify / TCP FIN when tearing down a tunnel.
 const TUNNEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// A warm attempt followed by one fresh dial. The dominant failure mode on a
 /// lossy path is a silently dead pooled tunnel, and a fresh dial recovers it.
 const CONNECT_ATTEMPTS: usize = 2;
-/// Close idle TCP relay streams after this long with zero data transfer in either
-/// direction so abandoned HTTP keep-alive sockets do not hold tunnel leases indefinitely.
-const TCP_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 static NEXT_HEARTBEAT_ID: AtomicU64 = AtomicU64::new(1_000_000);
 
 pub async fn run(config: ClientConfigFile) -> Result<(), AppError> {
@@ -125,9 +122,7 @@ pub async fn run_with_shutdown_ready_pool_stats_and_network_events(
             loop {
                 events.notified().await;
                 if !pool.is_dormant() {
-                    info!(
-                        "host network connectivity change notified; probing and refilling tunnel pool"
-                    );
+                    info!("host network connectivity change notified; clearing refill backoff");
                 }
                 pool.notify_network_available().await;
             }
@@ -167,101 +162,53 @@ pub async fn run_with_shutdown_ready_pool_stats_and_network_events(
             }
         })
     });
-    let heartbeat_config = config.clone();
+    let client_config = config.client.clone();
+    let heartbeat_pool = pool.clone();
     let heartbeat_network_events = network_events;
     let heartbeat = tokio::spawn(async move {
-        if heartbeat_config.client.heartbeat_interval_secs == 0 {
+        if client_config.heartbeat_interval_secs == 0 {
             debug!("client heartbeat channel is disabled (heartbeat_interval_secs = 0)");
             return;
         }
-        let server_addr = match heartbeat_config.client.server_addr.parse() {
-            Ok(addr) => addr,
-            Err(err) => {
-                warn!(error = %err, "heartbeat server address is invalid");
-                return;
-            }
-        };
         loop {
             while !*heartbeat_enabled.borrow_and_update() {
                 if heartbeat_enabled.changed().await.is_err() {
                     return;
                 }
             }
-            let tls_config = heartbeat_config.tls.clone();
-            let client_config = heartbeat_config.client.clone();
-            let network_events = heartbeat_network_events.clone();
-            let run_loop = async {
-                let mut consecutive_failures = 0u32;
-                loop {
-                    let started = Instant::now();
-                    let result = match build_client_tls_context(&tls_config) {
-                        Ok(tls) => {
-                            run_heartbeat(
-                                server_addr,
-                                &client_config.shared_secret,
-                                &resolve_client_id(&client_config.client_id),
-                                Duration::from_secs(client_config.connect_timeout_secs.max(1)),
-                                tls,
-                                NEXT_HEARTBEAT_ID.fetch_add(1, Ordering::Relaxed),
-                                // The server pushes one heartbeat per interval, so waiting only
-                                // `heartbeat_timeout_secs` between pushes would drop and redial the
-                                // channel every cycle. Allow a full interval plus the timeout.
-                                Duration::from_secs(
-                                    client_config.heartbeat_interval_secs.max(1)
-                                        + client_config.heartbeat_timeout_secs.max(1),
-                                ),
-                            )
-                            .await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    if started.elapsed() >= Duration::from_secs(30) {
-                        consecutive_failures = 0;
-                    }
-                    match result {
-                        Ok(()) => {
-                            consecutive_failures = 0;
-                        }
-                        Err(err) => {
-                            consecutive_failures = consecutive_failures.saturating_add(1);
-                            let shift = consecutive_failures.saturating_sub(1).min(5);
-                            let retry_secs = (10u64 << shift).min(300);
-                            warn!(
-                                error = %err,
-                                consecutive_failures,
-                                retry_secs,
-                                "heartbeat channel unavailable; backing off before retry"
-                            );
-                            if let Some(events) = network_events.as_ref() {
-                                tokio::select! {
-                                    _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
-                                    _ = events.notified() => {
-                                        consecutive_failures = 0;
-                                    }
-                                }
-                            } else {
-                                tokio::time::sleep(Duration::from_secs(retry_secs)).await;
-                            }
-                        }
-                    }
-                }
-            };
-            tokio::select! {
-                _ = run_loop => {}
-                changed = async {
-                    loop {
-                        if heartbeat_enabled.changed().await.is_err() {
-                            return false;
-                        }
-                        if !*heartbeat_enabled.borrow_and_update() {
-                            return true;
-                        }
-                    }
-                } => {
-                    if !changed {
-                        return;
-                    }
+            let mut failures = 0u32;
+            while *heartbeat_enabled.borrow_and_update() {
+                let started = Instant::now();
+                let result = run_heartbeat(
+                    &heartbeat_pool,
+                    NEXT_HEARTBEAT_ID.fetch_add(1, Ordering::Relaxed),
+                    client_config.heartbeat_interval_secs,
+                    client_config.heartbeat_timeout_secs,
+                    &mut heartbeat_enabled,
+                )
+                .await;
+                let Err(err) = result else {
                     debug!("heartbeat channel suspended during dormancy");
+                    break;
+                };
+                if started.elapsed() >= Duration::from_secs(30) {
+                    failures = 0;
+                }
+                let retry_secs = (10u64 << failures.min(5)).min(300);
+                failures = failures.saturating_add(1);
+                warn!(error = %err, consecutive_failures = failures, retry_secs,
+                    "heartbeat channel unavailable; backing off before retry");
+                let network_changed = async {
+                    if let Some(events) = &heartbeat_network_events {
+                        events.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                    _ = network_changed => failures = 0,
+                    _ = heartbeat_enabled.wait_for(|active| !*active) => break,
                 }
             }
         }
@@ -485,6 +432,9 @@ async fn serve_connect(
                     "SOCKS5 CONNECT attempt failed"
                 );
                 let retryable = failure.retryable;
+                if retryable {
+                    pool.record_stale_tunnel().await;
+                }
                 last_failure = Some(failure);
                 if !retryable {
                     break;
@@ -539,21 +489,17 @@ async fn serve_connect(
     }
 
     let result = tokio::select! {
-        copied = copy_bidirectional(&mut stream, &mut tunnel) => copied,
-        _ = wait_for_tcp_relay_idle(pool) => {
-            debug!(
-                client = %peer,
-                destination = %destination,
-                tunnel_id,
-                idle_timeout_secs = TCP_RELAY_IDLE_TIMEOUT.as_secs(),
-                "closing idle tcp socks5 session"
-            );
-            let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
-            Ok((0, 0))
-        }
+        _ = tunnel.closed_by_heartbeat() => return Ok(()),
+        result = crate::relay::copy_with_idle_timeout(&mut stream, &mut tunnel, pool.tunnel_idle) => result,
     };
     match result {
-        Ok((up_bytes, down_bytes)) => {
+        Ok(None) => {
+            debug!(client = %peer, destination = %destination, tunnel_id,
+                idle_timeout_secs = pool.tunnel_idle.as_secs(), "closing idle tcp socks5 session");
+            let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
+            Ok(())
+        }
+        Ok(Some((up_bytes, down_bytes))) => {
             debug!(
                 client = %peer,
                 destination = %destination,
@@ -582,6 +528,24 @@ struct ConnectFailure {
     rejected: bool,
 }
 
+async fn acquire_for_open(pool: &TunnelPool, fresh: bool) -> Result<TunnelLease, AppError> {
+    let acquire_timeout = pool.acquire_budget();
+    tokio::time::timeout(acquire_timeout, async {
+        if fresh {
+            pool.acquire_fresh().await
+        } else {
+            pool.acquire().await
+        }
+    })
+    .await
+    .map_err(|_| {
+        AppError::Boxed(format!(
+            "acquire tunnel timed out after {}s (fresh={fresh})",
+            acquire_timeout.as_secs()
+        ))
+    })?
+}
+
 /// Acquires a tunnel and opens a CONNECT stream on it.
 ///
 /// `fresh` skips the idle pool so a stale pooled tunnel cannot fail the whole
@@ -592,38 +556,14 @@ async fn open_connect_once(
     destination: &HostWithPort,
     fresh: bool,
 ) -> Result<(TunnelLease, String, u64, u64), ConnectFailure> {
-    // Allow enough time for stale-tunnel probing plus one cold dial on the
-    // initial acquire, while a fresh retry skips probing and only needs a single
-    // cold-dial budget.
-    let acquire_timeout = if fresh {
-        pool.fresh_acquire_budget()
-    } else {
-        pool.acquire_budget()
-    };
     let acquire_started = Instant::now();
-    let mut tunnel = tokio::time::timeout(acquire_timeout, async {
-        if fresh {
-            pool.acquire_fresh().await
-        } else {
-            pool.acquire().await
-        }
-    })
-    .await
-    .map_err(|_| ConnectFailure {
-        err: AppError::Boxed(format!(
-            "acquire tunnel timed out after {}s (fresh={fresh})",
-            acquire_timeout.as_secs()
-        )),
-        // `pool.acquire()` already falls back to `acquire_fresh()`; retrying
-        // another cold dial when dialing itself failed only doubles latency.
-        retryable: false,
-        rejected: false,
-    })?
-    .map_err(|err| ConnectFailure {
-        err,
-        retryable: false,
-        rejected: false,
-    })?;
+    let mut tunnel = acquire_for_open(pool, fresh)
+        .await
+        .map_err(|err| ConnectFailure {
+            err,
+            retryable: false,
+            rejected: false,
+        })?;
     let acquire_ms = acquire_started.elapsed().as_millis() as u64;
     let from_pool = tunnel.from_pool();
 
@@ -679,76 +619,52 @@ async fn open_connect_once(
     }
 }
 
-async fn wait_for_tcp_relay_idle(pool: &TunnelPool) {
-    let check_interval = Duration::from_secs(30);
-    loop {
-        tokio::time::sleep(check_interval).await;
-        if pool
-            .snapshot()
-            .await
-            .last_traffic_age_secs
-            .is_some_and(|age| age >= TCP_RELAY_IDLE_TIMEOUT.as_secs())
-        {
-            return;
-        }
-    }
-}
-
 async fn serve_udp_associate(
     mut tcp_stream: TcpStream,
     peer: SocketAddr,
     config: &ClientConfigFile,
     pool: &TunnelPool,
 ) -> Result<(), AppError> {
-    let acquire_timeout = pool.acquire_budget();
-    let mut tunnel = match tokio::time::timeout(acquire_timeout, pool.acquire()).await {
-        Ok(Ok(tunnel)) => tunnel,
-        Ok(Err(err)) => {
-            warn!(client = %peer, error = %err, "acquire udp tunnel failed");
-            // Answer the request even on failure; otherwise the caller waits for
-            // its own timeout instead of failing fast and retrying.
-            let _ = server::Reply::error_reply(ReplyKind::HostUnreachable)
-                .write_to(&mut tcp_stream)
-                .await;
-            return Ok(());
-        }
-        Err(_) => {
-            warn!(
-                client = %peer,
-                timeout_secs = acquire_timeout.as_secs(),
-                "acquire udp tunnel timed out"
-            );
-            let _ = server::Reply::error_reply(ReplyKind::HostUnreachable)
-                .write_to(&mut tcp_stream)
-                .await;
-            return Ok(());
-        }
-    };
-    if let Err(err) = write_open_udp(&mut tunnel).await {
-        warn!(client = %peer, error = %err, "write open udp request failed");
-        let _ = server::Reply::error_reply(ReplyKind::HostUnreachable)
+    // Retry only a failed reserve, before the local UDP relay accepts any payload.
+    let mut fresh = false;
+    let mut tunnel = loop {
+        let mut tunnel = match acquire_for_open(pool, fresh).await {
+            Ok(tunnel) => tunnel,
+            Err(err) => {
+                warn!(client = %peer, error = %err, "acquire udp tunnel failed");
+                let _ = server::Reply::error_reply(ReplyKind::HostUnreachable)
+                    .write_to(&mut tcp_stream)
+                    .await;
+                return Ok(());
+            }
+        };
+        tunnel.use_udp_framing();
+        let opened = tokio::time::timeout(TUNNEL_OPEN_TIMEOUT, async {
+            write_open_udp(&mut tunnel).await?;
+            read_response(&mut tunnel).await
+        })
+        .await;
+        let kind = match opened {
+            Ok(Ok(())) => break tunnel,
+            Ok(Err(AppError::Io(_))) | Err(_) if tunnel.from_pool() => {
+                pool.record_stale_tunnel().await;
+                fresh = true;
+                continue;
+            }
+            Ok(Err(err)) => {
+                warn!(client = %peer, error = %err, "tunnel open udp failed");
+                ReplyKind::GeneralServerFailure
+            }
+            Err(_) => {
+                warn!(client = %peer, "wait udp tunnel response timed out");
+                ReplyKind::HostUnreachable
+            }
+        };
+        let _ = server::Reply::error_reply(kind)
             .write_to(&mut tcp_stream)
             .await;
         return Ok(());
-    }
-    match tokio::time::timeout(TUNNEL_OPEN_TIMEOUT, read_response(&mut tunnel)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            warn!(client = %peer, error = %err, "tunnel open udp failed");
-            let _ = server::Reply::error_reply(ReplyKind::GeneralServerFailure)
-                .write_to(&mut tcp_stream)
-                .await;
-            let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
-            return Ok(());
-        }
-        Err(_) => {
-            warn!(client = %peer, "wait udp tunnel response timed out");
-            let _ = server::Reply::error_reply(ReplyKind::HostUnreachable)
-                .write_to(&mut tcp_stream)
-                .await;
-            return Ok(());
-        }
-    }
+    };
     info!(client = %peer, "udp tunnel connected");
 
     let udp_bind = SocketAddr::new(parse_bind_ip(&config.socks5.bind)?, 0);
@@ -758,14 +674,18 @@ async fn serve_udp_associate(
         .write_to(&mut tcp_stream)
         .await?;
 
-    let idle_timeout = Duration::from_secs(config.udp.idle_timeout_secs.max(5));
+    let idle_timeout = Duration::from_secs(config.udp.idle_timeout_secs.max(1));
     let mut udp_buf = vec![0u8; 65535];
     let mut last_activity = Instant::now();
     let mut client_udp_addr: Option<SocketAddr> = None;
 
+    let closed = tunnel.closed_by_heartbeat();
+    tokio::pin!(closed);
     let mut drain_sink = tokio::io::sink();
     loop {
+        let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
         tokio::select! {
+            _ = &mut closed => return Ok(()),
             read = udp_socket.recv_from(&mut udp_buf) => {
                 let (n, from) = read?;
                 if from.ip() != peer.ip() {
@@ -780,6 +700,7 @@ async fn serve_udp_associate(
 
                 let (target, payload) = parse_socks5_udp_datagram(&udp_buf[..n])?;
                 write_udp_packet(&mut tunnel, &target, payload).await?;
+                tunnel.touch_traffic();
                 last_activity = Instant::now();
             }
             opcode = read_opcode(&mut tunnel) => {
@@ -789,6 +710,7 @@ async fn serve_udp_associate(
                     if let Some(client_udp_addr) = client_udp_addr {
                         let packet = build_socks5_udp_datagram(&source, &payload);
                         udp_socket.send_to(&packet, client_udp_addr).await?;
+                        tunnel.touch_traffic();
                         last_activity = Instant::now();
                     }
                 } else if opcode_is_close(opcode) {
@@ -797,25 +719,17 @@ async fn serve_udp_associate(
                     return Ok(());
                 } else if opcode_is_ping(opcode) {
                     write_pong(&mut tunnel).await?;
-                    last_activity = Instant::now();
-                } else if opcode_is_pong(opcode) {
-                    last_activity = Instant::now();
-                } else {
+                } else if !opcode_is_pong(opcode) {
                     return Err(AppError::InvalidConfig(format!(
                         "unexpected tunnel opcode during udp associate: {opcode}"
                     )));
                 }
             }
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                if last_activity.elapsed() >= idle_timeout {
-                    let _ = write_close(&mut tunnel).await;
-                    let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
-                    info!(client = %peer, "udp associate idle timeout reached");
-                    return Ok(());
-                }
-                if last_activity.elapsed() >= Duration::from_secs(15) {
-                    let _ = write_ping(&mut tunnel).await;
-                }
+            _ = tokio::time::sleep(remaining) => {
+                let _ = write_close(&mut tunnel).await;
+                let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, tunnel.shutdown()).await;
+                info!(client = %peer, "udp associate idle timeout reached");
+                return Ok(());
             }
             read = tokio::io::copy(&mut tcp_stream, &mut drain_sink) => {
                 let _ = read?;
@@ -873,6 +787,63 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn udp_reuses_without_ping_and_retries_only_a_dead_reserve() {
+        use crate::tunnel::{opcode_is_udp, server_handshake, write_response};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ClientConfigFile::default();
+        config.client.server_addr = listener.local_addr().unwrap().to_string();
+        config.client.pool_size = 1;
+        config.client.heartbeat_interval_secs = 0;
+        config.udp.idle_timeout_secs = 1;
+        let secret = config.client.shared_secret.clone();
+        let (tx, mut requests) = tokio::sync::mpsc::channel(4);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let tx = tx.clone();
+                let secret = secret.clone();
+                tokio::spawn(async move {
+                    server_handshake(&mut stream, &secret, false, 1).await.unwrap();
+                    if let Ok(opcode) = read_opcode(&mut stream).await {
+                        let _ = tx.send((opcode, stream)).await;
+                    }
+                });
+            }
+        });
+        let pool = TunnelPool::new(&config.client, None).unwrap();
+        let maintainer = pool.spawn_maintainer();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            drop(pool.acquire().await.unwrap());
+            while pool.idle_len() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            pool.notify_network_available().await;
+            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut control = TcpStream::connect(local.local_addr().unwrap()).await.unwrap();
+            let (stream, peer) = local.accept().await.unwrap();
+            let relay = serve_udp_associate(stream, peer, &config, &pool);
+            let check = async {
+                let (op, stale) = requests.recv().await.unwrap();
+                assert!(opcode_is_udp(op), "first frame must be UDP OPEN");
+                drop(stale);
+                let (op, mut fresh) = requests.recv().await.unwrap();
+                assert!(opcode_is_udp(op));
+                write_response(&mut fresh, 0, "ok").await.unwrap();
+                let mut reply = [0; 10];
+                control.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply[..2], [5, 0]);
+                assert!(opcode_is_close(read_opcode(&mut fresh).await.unwrap()));
+                assert_eq!(pool.snapshot().await.reaped_stale_total, 1);
+            };
+            let (result, ()) = tokio::join!(relay, check);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        maintainer.abort();
+        server.abort();
+    }
+
     /// A CONNECT that never reaches a target must still be answered, otherwise
     /// the caller blocks until its own timeout instead of retrying.
     #[tokio::test]
@@ -895,6 +866,7 @@ mod tests {
             connect_timeout_secs: 2,
             heartbeat_interval_secs: 0,
             heartbeat_timeout_secs: 1,
+            ..TunnelClientConfig::default()
         };
         let pool = TunnelPool::new(&config, None).expect("build pool");
 
@@ -946,7 +918,7 @@ mod tests {
                 };
                 let seq = accepted_task.fetch_add(1, Ordering::SeqCst) + 1;
                 tokio::spawn(async move {
-                    if crate::tunnel::server_handshake(&mut stream, "test-secret", false)
+                    if crate::tunnel::server_handshake(&mut stream, "test-secret", false, 1)
                         .await
                         .is_err()
                     {
@@ -989,6 +961,7 @@ mod tests {
             connect_timeout_secs: 2,
             heartbeat_interval_secs: 0,
             heartbeat_timeout_secs: 1,
+            ..TunnelClientConfig::default()
         };
         let pool = TunnelPool::new(&config, None).expect("build pool");
         let maintainer = pool.spawn_maintainer();
@@ -1069,7 +1042,7 @@ mod tests {
             while let Ok((mut stream, _)) = mock_server.accept().await {
                 let reqs = connect_requests_task.clone();
                 tokio::spawn(async move {
-                    if crate::tunnel::server_handshake(&mut stream, "test-secret", false)
+                    if crate::tunnel::server_handshake(&mut stream, "test-secret", false, 1)
                         .await
                         .is_err()
                     {
@@ -1097,6 +1070,7 @@ mod tests {
             connect_timeout_secs: 2,
             heartbeat_interval_secs: 0,
             heartbeat_timeout_secs: 1,
+            ..TunnelClientConfig::default()
         };
         let pool = TunnelPool::new(&config, None).expect("build pool");
 
@@ -1143,7 +1117,7 @@ mod tests {
             while let Ok((mut stream, _)) = mock_server.accept().await {
                 let reqs = connect_requests_task.clone();
                 tokio::spawn(async move {
-                    if crate::tunnel::server_handshake(&mut stream, "test-secret", false)
+                    if crate::tunnel::server_handshake(&mut stream, "test-secret", false, 1)
                         .await
                         .is_err()
                     {
@@ -1170,6 +1144,7 @@ mod tests {
             connect_timeout_secs: 2,
             heartbeat_interval_secs: 0,
             heartbeat_timeout_secs: 1,
+            ..TunnelClientConfig::default()
         };
         let pool = TunnelPool::new(&config, None).expect("build pool");
 

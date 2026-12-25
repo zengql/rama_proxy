@@ -280,6 +280,9 @@ struct ClientSettings {
     client_id: String,
     socks5_port: u16,
     pool_size: usize,
+    tunnel_idle_secs: u64,
+    heartbeat_interval_secs: u64,
+    heartbeat_grace_secs: u64,
     udp_enabled: bool,
     tls_enabled: bool,
     tls_server_name: String,
@@ -295,6 +298,9 @@ impl Default for ClientSettings {
             client_id: String::new(),
             socks5_port: 1080,
             pool_size: 4,
+            tunnel_idle_secs: 180,
+            heartbeat_interval_secs: 60,
+            heartbeat_grace_secs: 300,
             udp_enabled: false,
             tls_enabled: false,
             tls_server_name: String::new(),
@@ -305,15 +311,19 @@ impl Default for ClientSettings {
 }
 
 impl ClientSettings {
-    fn into_config(&self) -> ClientConfigFile {
+    fn into_config(&self) -> Result<ClientConfigFile, String> {
+        if self.heartbeat_interval_secs == 0 {
+            return Err("心跳检测间隔必须大于 0 秒".into());
+        }
         let mut config = ClientConfigFile::default();
         config.client.server_addr = self.server_addr.trim().to_string();
         config.client.shared_secret = self.shared_secret.clone();
         config.client.client_id = self.client_id.trim().to_string();
         config.client.pool_size = self.pool_size;
-        // Core runtime handles on-demand wake-up and two-stage dormancy
-        // (5m reserved pool close + 5m heartbeat grace -> dormant).
-        config.client.heartbeat_interval_secs = 60;
+        config.client.tunnel_idle_secs = self.tunnel_idle_secs;
+        config.client.heartbeat_grace_secs = self.heartbeat_grace_secs;
+        config.udp.idle_timeout_secs = self.tunnel_idle_secs;
+        config.client.heartbeat_interval_secs = self.heartbeat_interval_secs;
 
         // Mobile clients are intentionally local-only. Do not accept a
         // configurable LAN bind address from the frontend.
@@ -335,6 +345,10 @@ impl ClientSettings {
         config.tls.client_key_path.clear();
 
         config
+            .client
+            .validate_timers()
+            .map_err(|err| err.to_string())?;
+        Ok(config)
     }
 
     fn from_config(config: &ClientConfigFile) -> Self {
@@ -344,6 +358,13 @@ impl ClientSettings {
             client_id: config.client.client_id.clone(),
             socks5_port: config.socks5.port,
             pool_size: config.client.pool_size,
+            tunnel_idle_secs: config.client.tunnel_idle_secs,
+            heartbeat_interval_secs: if config.client.heartbeat_interval_secs == 0 {
+                60
+            } else {
+                config.client.heartbeat_interval_secs
+            },
+            heartbeat_grace_secs: config.client.heartbeat_grace_secs,
             udp_enabled: config.udp.enabled,
             tls_enabled: config.tls.enabled,
             tls_server_name: config.tls.server_name.clone(),
@@ -351,6 +372,25 @@ impl ClientSettings {
             tls_insecure_skip_verify: config.tls.insecure_skip_verify,
         }
     }
+}
+
+#[test]
+fn mobile_timers_validate_and_survive_config_round_trip() {
+    let mut settings = ClientSettings::default();
+    settings.heartbeat_interval_secs = 0;
+    assert!(settings.into_config().is_err());
+    settings.heartbeat_interval_secs = 90;
+    settings.heartbeat_grace_secs = 179;
+    assert!(settings.into_config().is_err());
+    settings.heartbeat_grace_secs = 180;
+    settings.tunnel_idle_secs = 110;
+    let saved = toml::to_string(&settings.into_config().unwrap()).unwrap();
+    let config: ClientConfigFile = toml::from_str(&saved).unwrap();
+    assert_eq!(config.udp.idle_timeout_secs, 110);
+    let loaded = ClientSettings::from_config(&config);
+    assert_eq!(loaded.tunnel_idle_secs, 110);
+    assert_eq!(loaded.heartbeat_interval_secs, 90);
+    assert_eq!(loaded.heartbeat_grace_secs, 180);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -613,6 +653,7 @@ async fn restore_runtime_from_android(data_dir: String) -> Result<String, String
         config.client.heartbeat_interval_secs = 60;
     }
     config.socks5.tcp_keepalive_secs = 300;
+    config.udp.idle_timeout_secs = config.client.tunnel_idle_secs;
 
     info!(
         data_dir = %data_dir.display(),
@@ -923,7 +964,7 @@ async fn save_config(app: tauri::AppHandle, settings: ClientSettings) -> Result<
         .ok_or_else(|| "应用配置路径无效".to_string())?;
     fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败: {err}"))?;
 
-    let config = settings.into_config();
+    let config = settings.into_config()?;
     let content =
         toml::to_string_pretty(&config).map_err(|err| format!("序列化配置失败: {err}"))?;
     fs::write(&path, content.as_bytes()).map_err(|err| format!("写入配置失败: {err}"))?;
@@ -940,7 +981,7 @@ async fn save_config(app: tauri::AppHandle, settings: ClientSettings) -> Result<
 #[tauri::command]
 async fn validate_config(settings: ClientSettings) -> Result<(), String> {
     settings
-        .into_config()
+        .into_config()?
         .validate()
         .map_err(|err| err.to_string())
 }
@@ -1058,7 +1099,7 @@ async fn start_client(
     app: tauri::AppHandle,
     settings: ClientSettings,
 ) -> Result<ClientStatus, String> {
-    let config = settings.into_config();
+    let config = settings.into_config()?;
     start_runtime(state.service.clone(), config, Some(app.clone())).await?;
 
     let foreground_error = start_foreground_service(&app).await.err();

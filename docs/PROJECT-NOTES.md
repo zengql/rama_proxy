@@ -55,19 +55,20 @@ E:\project\rust\rama_proxy\proxy-mobile\src-tauri\gen\android
 
 ## 4. TCP 连接池与 UDP ASSOCIATE
 
-### 4.1 两者相互独立
+### 4.1 共用备用隧道，独立计算空闲时间
 
-TCP 连接池由客户端启动后主动预热和补充，不依赖 SOCKS5 客户端发起 `UDP ASSOCIATE`。已验证以下两个测试均通过：
+TCP CONNECT 和 UDP ASSOCIATE 从同一个池中取出隧道。仅新请求会检查缺口并补池。以下端到端测试覆盖了这些行为。
 
+- `idle_sessions_and_reserves_expire_while_another_tcp_stays_busy`
 - `socks5_udp_associate_relays_datagrams_end_to_end`
 - `tcp_pool_warms_without_udp_associate`
 
-正常情况下，即使 UDP 关闭，启动 SOCKS5 后也应逐渐出现连接池隧道。预期日志包括：
+启动 SOCKS5 后连接池处于休眠状态。首次请求触发建连，预期日志如下。
 
 ```text
 warm tunnel pool below target; scheduling refill
 starting idle tunnel creation
-fresh tunnel connection is ready
+Rama tunnel ready
 idle tunnel added to pool
 heartbeat tunnel snapshot received
 ```
@@ -91,7 +92,7 @@ tunnel handshake failed
 tls connect failed
 ```
 
-如果开启 UDP 后连接池“突然正常”，通常是因为这次操作触发保存/重启，使之前失败的预热重新执行，而不是 UDP 本身创建了 TCP 池。应同时看客户端池状态和服务端 `heartbeat tunnel snapshot sent` 中的 `tunnel_count`。
+业务与备用隧道全部关闭后，心跳仍保留一段时间。此时服务端 `heartbeat tunnel snapshot sent` 的 `tunnel_count` 可以为零。
 
 ### 4.2 UDP 限制
 
@@ -122,15 +123,13 @@ tls connect failed
 - 自动恢复会检查 `resume.intent`，再读取 `dataDir/client.toml`，重新初始化同名日志文件并启动 Rust runtime。
 - Tauri 命令和 JNI 恢复共用进程级 `SERVICE_STATE`；启动过程用互斥锁串行化，避免并发重复绑定 `127.0.0.1:1080`。
 - 恢复进度通过 `restoreInProgress` 暴露，失败原因通过 `restoreError` 返回；通知和界面会显示“恢复中”或需要重新打开应用。
-- `PARTIAL_WAKE_LOCK` 与 `WIFI_MODE_FULL_HIGH_PERF` Wi-Fi Lock：**按实际字节流量持有**。代理隧道有字节读写时立即申请；最近一次字节传输结束并持续 10 秒后释放。WakeLock 带 10 分钟超时兜底，有流量期间 Rust 每 2 分钟续期一次；Rust 运行时退出时会主动释放。空闲时允许设备睡眠，避免系统提示“阻止睡眠 / 耗电异常”。
-  - “有流量”按连接池实际字节读写时间 `lastTrafficAgeSecs < 10` 判断，而非仅按租约数 `active` 判断。即使采集客户端持有 HTTP keep-alive 连接池未关闭，只要无实际数据收发超过 10 秒，锁就会自动释放；且空闲超过 3 分钟的本地 TCP 代理连接会自动关闭并释放隧道租约。
-  - 移动端关闭冗余的 60 秒独立心跳通道（`heartbeat_interval_secs = 0`），避免每天 1,440 次后台射频唤醒触发 Android 系统“Frequently refreshes in the background（后台频繁刷新）”告警。
-  - 无代理流量超过 3 分钟后，连接池进入深度空闲热备模式（Deep Idle Standby）：自动收缩多余空闲连接，**始终保留 1 条已验证的在线热备隧道**（探测间隔放宽至 10 分钟，并配置 300 秒 TCP Keepalive），新请求到来时立即复用并扩容回完整 `poolSize`。
-  - `ProxyForegroundService` 注册 `ConnectivityManager.NetworkCallback`（需 `ACCESS_NETWORK_STATE` 权限），在 Wi-Fi / 5G 切换或网络恢复时通过 JNI `nativeNotifyNetworkAvailable` 立即唤醒 Rust 连接池探测并补池，保证代理时刻具备可用网络连接。
-  - 释放锁后 Wi-Fi 进入省电模式，空闲后首个请求的延迟会略增，属于预期代价。
-- 空闲隧道的复用校验使用墙钟时间：`Instant` 在 Android 挂起期间不计时，长时间睡眠后的空闲隧道会在复用前先 ping 探测，失效则丢弃并新建。
-- 心跳由服务端推送，默认间隔 60 秒；客户端等待下一次心跳的超时为 `heartbeat_interval_secs + heartbeat_timeout_secs`。服务端与客户端的 `heartbeat_interval_secs` 应保持一致或客户端更大。
-- 通知渠道和电池优化豁免入口。**必须**将应用加入电池优化白名单：白名单应用在 Doze 下保留网络访问，否则 Doze 会切断后台网络。即使在白名单内，设备挂起时收到的 TCP 包能否唤醒设备取决于芯片和厂商实现，不作保证。实际表现是：空闲睡眠后，首个请求可能要先探测或重新建立隧道，会多一些延迟，但不会直接失败。
+- Android 后台暂停 WebView 定时器，不申请 WakeLock 或 Wi-Fi Lock。
+- 每条 TCP 和备用隧道按 `[client].tunnel_idle_secs` 独立回收，默认 180 秒。移动端将同一值写入 `[udp].idle_timeout_secs`。普通隧道不主动发送 PING，客户端和服务端之间的隧道不启用内核 TCP KeepAlive。仍应答旧端的 PING，控制包不续期。切网时仅清除补池退避。
+- V3 握手返回服务端连接 ID。客户端只确认本地仍持有的 ID，连续两轮缺失才关闭。设备之间必须使用不同的客户端 ID。V2 兼容模式沿用旧心跳。
+- 最后一条业务和备用隧道关闭后，心跳继续保留 `heartbeat_grace_secs`，默认 300 秒，至少覆盖两个心跳周期。此时有新请求会取消休眠。
+- 备用隧道按墙钟时间判断是否过期，包含 Android 挂起的时间。复用时直接发送建连请求。若旧隧道在 TCP CONNECT 或 UDP ASSOCIATE 建立阶段断开或超时，可新建隧道重试一次。已转发的业务数据不重放。
+- 心跳由服务端推送，默认间隔 60 秒，V3 取服务端和客户端配置中的较长值。客户端等待下一次心跳的超时为 `heartbeat_interval_secs + heartbeat_timeout_secs`。服务端与客户端的 `heartbeat_interval_secs` 应保持一致或客户端更大。
+- 通知渠道和电池优化豁免入口。**必须**将应用加入电池优化白名单：白名单应用在 Doze 下保留网络访问，否则 Doze 会切断后台网络。即使在白名单内，设备挂起时收到的 TCP 包能否唤醒设备取决于芯片和厂商实现，不作保证。睡眠后的首个请求可能需要重新建立隧道，延迟会增加。
 - 进程内的 tokio 定时器（连接池维护、统计推送、心跳重连）不会把设备从挂起中唤醒，只在设备醒着时运行。
 
 这些措施不能绕过小米、华为、OPPO、vivo 等设备的厂商省电策略。需要允许应用自启动、后台运行，并关闭针对本应用的电池优化限制。
@@ -142,7 +141,7 @@ tls connect failed
 - `START_STICKY` 不保证系统一定重建服务。若整个进程被厂商策略杀死、用户强制停止或系统禁止重建，仍需厂商保活或手动打开应用。
 - Tauri 与 JNI 恢复共享 runtime state 并串行启动，但不能修复上游网络、TLS 证书或服务端不可达等外部故障。
 - 前台服务状态、恢复状态、WakeLock、Wi-Fi Lock 可能因系统重建而变化，界面会显示 `foregroundServiceError`、`restoreInProgress`、`restoreError`。WakeLock / Wi-Fi Lock 还会随流量变化，空闲时显示“未持有”属于正常状态。
-- 升级到 60 秒心跳时，需要手动修改已部署服务端（及桌面客户端）配置中的 `heartbeat_interval_secs = 60`；代码默认值只对未显式配置的文件生效。移动端每次启动使用代码默认值，不受影响。
+- 升级到 60 秒心跳时，需要手动修改已部署服务端（及桌面客户端）配置中的 `heartbeat_interval_secs = 60`；代码默认值只对未显式配置的文件生效。移动端在高级选项中配置心跳检测间隔。
 
 ## 6. 日志和日志上限
 
@@ -433,7 +432,7 @@ $adb = 'D:\resp\android\platform-tools\adb.exe'
 - 没有 PID：整个进程已被 Android 或厂商电源策略杀死，已有连接必然全部断开。
 - 有 PID、没有前台服务：Kotlin 前台服务生命周期异常，结合 Logcat 排查。
 - PID 和前台服务都在、连接池为 0：查看 `lastRefillError`、`consecutiveFailures`，通常是网络切换、TLS、证书或上游不可达。
-- 连接池存在但服务端连接消失：检查 Wi-Fi/移动网络切换和上游 NAT 空闲超时；客户端会定期探测空闲隧道并补池。
+- 连接池存在但服务端连接消失：检查 Wi-Fi/移动网络切换和上游 NAT 空闲超时；心跳核对双端连接 ID，新请求到达后才补池。
 - Kotlin 服务被 `START_STICKY` 重建后，先看 `restoreInProgress`、`restoreError` 和日志；正常会自动恢复 Rust SOCKS5，若标记、配置、native 库或端口绑定失败，则重新打开应用触发兜底恢复。
 
 查看日志：

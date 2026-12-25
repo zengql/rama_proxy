@@ -26,7 +26,7 @@ Rama Proxy 是一个基于 Rust 的代理项目，包含桌面端、核心 CLI/�
 
 - Android 客户端**只提供本地 SOCKS5 端口**，不实现 VPN/VpnService，也不接管系统全局流量；需要代理的应用必须手动填写 `127.0.0.1:<端口>`。
 - Android 前台服务被 `START_STICKY` 重建时会通过 JNI 自动恢复 Rust SOCKS5；若系统彻底杀掉进程、强制停止或禁止服务重建，仍需厂商保活或手动打开应用。
-- Android 的 TCP 连接池与 `UDP ASSOCIATE` 相互独立。开启 UDP 不是连接池预热的前提。
+- Android 的 TCP 和 UDP 共用备用隧道。仅新请求触发补池，空闲隧道逐条回收后，独立心跳继续对账。
 - TLS 启用前必须先在移动端导入 PEM CA 证书；移动端当前只管理 CA，不提供客户端证书/私钥导入。
 - Release 真机安装必须使用已签名 APK。出现“该安装包未包含任何证书”时，说明安装的是未签名产物，不能用它发布。
 - 升级包必须使用与已安装版本相同的签名证书。发布前需备份 keystore 和 `keystore.properties`。

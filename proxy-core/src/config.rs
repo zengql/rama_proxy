@@ -160,6 +160,10 @@ pub struct TunnelClientConfig {
     pub pool_size: usize,
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+    #[serde(default = "default_tunnel_idle_secs")]
+    pub tunnel_idle_secs: u64,
+    #[serde(default = "default_heartbeat_grace_secs")]
+    pub heartbeat_grace_secs: u64,
     #[serde(default = "default_heartbeat_interval_secs")]
     pub heartbeat_interval_secs: u64,
     #[serde(default = "default_heartbeat_timeout_secs")]
@@ -313,6 +317,24 @@ impl Default for ClientTlsConfig {
     }
 }
 
+impl TunnelClientConfig {
+    pub fn validate_timers(&self) -> Result<(), AppError> {
+        if self.tunnel_idle_secs == 0 {
+            return Err(AppError::InvalidConfig(
+                "tunnel_idle_secs must be positive".into(),
+            ));
+        }
+        if self.heartbeat_interval_secs > 0
+            && self.heartbeat_grace_secs < self.heartbeat_interval_secs.saturating_mul(2)
+        {
+            return Err(AppError::InvalidConfig(
+                "heartbeat_grace_secs must cover at least two heartbeat intervals".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for TunnelClientConfig {
     fn default() -> Self {
         Self {
@@ -321,6 +343,8 @@ impl Default for TunnelClientConfig {
             client_id: String::new(),
             pool_size: default_pool_size(),
             connect_timeout_secs: default_connect_timeout_secs(),
+            tunnel_idle_secs: default_tunnel_idle_secs(),
+            heartbeat_grace_secs: default_heartbeat_grace_secs(),
             heartbeat_interval_secs: default_heartbeat_interval_secs(),
             heartbeat_timeout_secs: default_heartbeat_timeout_secs(),
         }
@@ -478,6 +502,7 @@ impl ClientConfigFile {
                 "client.client_id must be a single-line string".to_string(),
             ));
         }
+        self.client.validate_timers()?;
         if self.client.pool_size == 0 {
             return Err(AppError::InvalidConfig(
                 "client.pool_size must be greater than 0".to_string(),
@@ -730,6 +755,14 @@ fn default_shared_secret() -> String {
     "change-me".to_string()
 }
 
+fn default_tunnel_idle_secs() -> u64 {
+    180
+}
+
+fn default_heartbeat_grace_secs() -> u64 {
+    300
+}
+
 fn default_pool_size() -> usize {
     8
 }
@@ -819,6 +852,8 @@ server_addr = "127.0.0.1:19090"
 shared_secret = "change-me"
 client_id = ""
 pool_size = 8
+tunnel_idle_secs = 180
+heartbeat_grace_secs = 300
 connect_timeout_secs = 10
 heartbeat_interval_secs = 60
 heartbeat_timeout_secs = 10
@@ -903,4 +938,15 @@ fn validate_http_connect_config(
     }
 
     Ok(())
+}
+
+#[test]
+fn rejects_invalid_tunnel_timers() {
+    for settings in [
+        "tunnel_idle_secs = 0",
+        "heartbeat_grace_secs = 1",
+    ] {
+        let config: ClientConfigFile = toml::from_str(&format!("[client]\nserver_addr = '127.0.0.1:9000'\nclient_id = 'test'\nshared_secret = 'abc'\n{settings}")).unwrap();
+        assert!(config.validate().is_err(), "{settings}");
+    }
 }

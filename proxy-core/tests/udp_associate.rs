@@ -570,7 +570,105 @@ fn on_demand_requests_reset_pool_and_heartbeat_idle_timers() -> Result<(), Box<d
     Ok(())
 }
 
-fn send_socks5_ping(socks5_port: u16, upstream_addr: SocketAddr) -> Result<(), Box<dyn Error>> {
+#[test]
+fn idle_sessions_and_reserves_expire_while_another_tcp_stays_busy() -> Result<(), Box<dyn Error>> {
+    const POOL_SIZE: usize = 2;
+    let temp_dir = TestDir::new("rama-proxy-idle")?;
+    let server_port = unused_tcp_port(None)?;
+    let socks5_port = unused_tcp_port(Some(server_port))?;
+
+    let server_config_path = temp_dir.path().join("server.toml");
+    let stats_socket_path = temp_dir.path().join("server.stats.sock");
+    write_server_config(&server_config_path, server_port, 1)?;
+
+    let mut server_command = Command::new(env!("CARGO_BIN_EXE_proxy-core"));
+    server_command
+        .arg("server")
+        .arg("--config")
+        .arg(&server_config_path)
+        .arg("--stats-socket")
+        .arg(&stats_socket_path);
+    let mut server = TestProcess::spawn("server", server_command, temp_dir.path())?;
+    wait_for_tcp(
+        &mut server,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, server_port)),
+    );
+
+    let client_config_path = temp_dir.path().join("client.toml");
+    write_client_config(
+        &client_config_path,
+        server_port,
+        socks5_port,
+        POOL_SIZE,
+        true,
+        1,
+    )?;
+
+    let config = fs::read_to_string(&client_config_path)?
+        .replace(
+            "[client]",
+            "[client]\ntunnel_idle_secs = 2\nheartbeat_grace_secs = 3",
+        )
+        .replace("idle_timeout_secs = 15", "idle_timeout_secs = 2");
+    fs::write(&client_config_path, config)?;
+    let mut client_command = Command::new(env!("CARGO_BIN_EXE_proxy-core"));
+    client_command
+        .arg("client")
+        .arg("--config")
+        .arg(&client_config_path);
+    let mut client = TestProcess::spawn("client", client_command, temp_dir.path())?;
+    wait_for_tcp(
+        &mut client,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, socks5_port)),
+    );
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let mut quiet = open_tcp(socks5_port, addr)?;
+    let (_quiet_peer, _) = listener.accept()?;
+    let mut busy = open_tcp(socks5_port, addr)?;
+    let (mut busy_peer, _) = listener.accept()?;
+    busy_peer.set_read_timeout(Some(IO_TIMEOUT))?;
+    let mut udp = TcpStream::connect((Ipv4Addr::LOCALHOST, socks5_port))?;
+    udp.set_read_timeout(Some(IO_TIMEOUT))?;
+    udp.write_all(&[5, 1, 0])?;
+    let mut method = [0; 2];
+    udp.read_exact(&mut method)?;
+    assert_eq!(method, [5, 0]);
+    udp.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    let mut reply = [0; 10];
+    udp.read_exact(&mut reply)?;
+    assert_eq!(reply[..2], [5, 0]);
+    thread::sleep(Duration::from_millis(400));
+    let warmed = count_occurrences(&client.logs(), "idle tunnel added to pool");
+    assert!(warmed >= POOL_SIZE);
+    for _ in 0..12 {
+        busy.write_all(b"x")?;
+        busy_peer.read_exact(&mut [0])?;
+        thread::sleep(Duration::from_millis(300));
+    }
+    for stream in [&mut quiet, &mut udp] {
+        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+        assert_eq!(stream.read(&mut [0])?, 0, "idle session must close");
+    }
+    let logs = client.logs();
+    assert!(logs.contains("expired reserved tunnel"), "{logs}");
+    assert_eq!(
+        count_occurrences(&logs, "idle tunnel added to pool"),
+        warmed
+    );
+    assert!(!logs.contains("entering dormant state"));
+    drop(busy);
+    drop(busy_peer);
+    thread::sleep(Duration::from_millis(600));
+    assert!(!client.logs().contains("entering dormant state"));
+    let _next = open_tcp(socks5_port, addr)?;
+    thread::sleep(Duration::from_millis(400));
+    assert!(count_occurrences(&client.logs(), "idle tunnel added to pool") > warmed);
+    Ok(())
+}
+
+fn open_tcp(socks5_port: u16, upstream_addr: SocketAddr) -> Result<TcpStream, Box<dyn Error>> {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks5_port))?;
     control.set_read_timeout(Some(IO_TIMEOUT))?;
     control.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -584,6 +682,11 @@ fn send_socks5_ping(socks5_port: u16, upstream_addr: SocketAddr) -> Result<(), B
     let mut reply = [0u8; 10];
     control.read_exact(&mut reply)?;
     assert_eq!(reply[..2], [0x05, 0x00]);
+    Ok(control)
+}
+
+fn send_socks5_ping(socks5_port: u16, upstream_addr: SocketAddr) -> Result<(), Box<dyn Error>> {
+    let mut control = open_tcp(socks5_port, upstream_addr)?;
     control.write_all(b"ping")?;
     let mut resp = [0u8; 4];
     control.read_exact(&mut resp)?;

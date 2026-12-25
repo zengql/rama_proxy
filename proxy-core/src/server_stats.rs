@@ -50,6 +50,7 @@ impl ServerStatsRegistry {
             id,
             close: close.clone(),
             client_id: String::new(),
+            tracked: false,
             client_addr,
             state: "handshake".to_string(),
             accepted_at_unix_secs: now,
@@ -64,9 +65,10 @@ impl ServerStatsRegistry {
         (id, close)
     }
 
-    pub async fn set_client_id(&self, id: u64, client_id: String) {
+    pub async fn set_client_id(&self, id: u64, client_id: String, tracked: bool) {
         self.update(id, |entry| {
             entry.client_id = client_id;
+            entry.tracked = tracked;
             entry.last_active_unix_secs = now_unix_secs();
         })
         .await;
@@ -196,12 +198,13 @@ impl ServerStatsRegistry {
         .await;
     }
 
-    pub async fn client_tunnel_ids(&self, client_id: &str) -> Vec<u64> {
+    pub async fn client_tunnel_ids(&self, client_id: &str, tracked: bool) -> Vec<u64> {
         self.connections
             .read()
             .await
             .values()
             .filter(|entry| entry.client_id == client_id && entry.state != "heartbeat")
+            .filter(|entry| !tracked || entry.tracked)
             .map(|entry| entry.id)
             .collect()
     }
@@ -341,6 +344,7 @@ pub struct ConnectionSnapshot {
 struct LiveConnection {
     id: u64,
     close: Arc<Notify>,
+    tracked: bool,
     client_id: String,
     client_addr: String,
     state: String,

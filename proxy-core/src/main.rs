@@ -18,6 +18,7 @@ use std::process::{Child, Command as ProcessCommand, Stdio};
 
 use clap::Parser;
 
+use crate::server_runtime::relay;
 use crate::cli::{
     BridgeCommand, Cli, ClientCommand, Command, HttpConnectProxyCommand, ModeAction, ServerCommand,
     UiCommand,

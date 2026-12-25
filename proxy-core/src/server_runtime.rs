@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -29,8 +30,8 @@ use crate::{
         opcode_is_close, opcode_is_connect, opcode_is_heartbeat_open, opcode_is_ping,
         opcode_is_pong, opcode_is_udp, opcode_is_udp_packet, read_connect_target, read_heartbeat,
         read_opcode, read_udp_packet, server_handshake, status_connect_failed,
-        status_resolve_failed, write_close, write_heartbeat, write_ping, write_pong,
-        write_response, write_udp_packet,
+        status_resolve_failed, write_close, write_heartbeat, write_pong, write_response,
+        write_udp_packet,
     },
 };
 
@@ -44,8 +45,6 @@ const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECS: u64 = 10;
 const TCP_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const SLOW_TARGET_DIAL_MS: u64 = 500;
-const UDP_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-const UDP_SELECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub async fn run(config: ServerConfigFile, stats_socket: PathBuf) -> Result<(), AppError> {
     let bind_ip = parse_bind_ip(&config.server.bind)?;
@@ -174,12 +173,11 @@ async fn handle_connection(
     handshake_permit: OwnedSemaphorePermit,
 ) -> Result<(), AppError> {
     let (connection_id, close) = stats.register_connection(peer.to_string()).await;
-    configure_tcp_stream(
-        &stream,
-        config.server.tcp_keepalive_secs,
-        connection_id,
-        peer,
-    );
+    // No kernel keepalive on the client-facing tunnel. Outbound sockets retain
+    // the server's configured keepalive policy.
+    if let Err(err) = stream.set_nodelay(true) {
+        warn!(connection_id, %peer, error = %err, "failed to enable TCP_NODELAY");
+    }
     let started_at = Instant::now();
     info!(
         connection_id,
@@ -270,8 +268,9 @@ where
         stream,
         &config.auth.shared_secret,
         config.auth.require_client_id,
+        connection_id,
     );
-    let client_id = tokio::time::timeout(
+    let (client_id, tracked) = tokio::time::timeout(
         std::time::Duration::from_secs(config.server.handshake_timeout_secs.max(1)),
         handshake,
     )
@@ -282,7 +281,9 @@ where
     })?
     .map_err(|err| AppError::Boxed(format!("tunnel handshake failed: {err}")))?;
     drop(handshake_permit);
-    stats.set_client_id(connection_id, client_id.clone()).await;
+    stats
+        .set_client_id(connection_id, client_id.clone(), tracked)
+        .await;
     stats.mark_idle(connection_id).await;
     info!(
         connection_id,
@@ -294,12 +295,19 @@ where
     loop {
         let opcode = tokio::select! {
             result = read_opcode(stream) => result?,
+            _ = tokio::time::sleep(TCP_RELAY_IDLE_TIMEOUT) => {
+                // Bound orphaned reserves even if the client and its heartbeat vanish.
+                return Ok(());
+            }
             _ = close.notified() => return Ok(()),
         };
+        if opcode_is_close(opcode) {
+            return Ok(());
+        }
         if opcode_is_heartbeat_open(opcode) {
             return tokio::select! {
                 _ = close.notified() => Ok(()),
-                result = serve_heartbeat_control(stream, peer, client_id, &config, stats, connection_id) => result,
+                result = serve_heartbeat_control(stream, peer, client_id, &config, stats, connection_id, tracked) => result,
             };
         }
         if opcode_is_ping(opcode) {
@@ -333,10 +341,24 @@ async fn serve_heartbeat_control<S>(
     config: &ServerConfigFile,
     stats: &ServerStatsRegistry,
     connection_id: u64,
+    tracked: bool,
 ) -> Result<(), AppError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let timeout = Duration::from_secs(config.server.heartbeat_timeout_secs.max(1));
+    let requested = if tracked {
+        tokio::time::timeout(timeout, stream.read_u64())
+            .await
+            .map_err(|_| AppError::Boxed("heartbeat interval negotiation timed out".into()))??
+    } else {
+        0
+    };
+    let interval = Duration::from_secs(config.server.heartbeat_interval_secs.max(1).max(requested));
+    if tracked {
+        stream.write_u64(interval.as_secs()).await?;
+        stream.flush().await?;
+    }
     if let Some(previous_id) = stats.register_heartbeat(&client_id, connection_id).await {
         if previous_id != connection_id {
             stats.close_connection(previous_id).await;
@@ -346,12 +368,12 @@ where
         connection_id,
         client = %peer,
         client_id = %client_id,
+        interval_secs = interval.as_secs(),
         "heartbeat control channel established"
     );
-    let interval = Duration::from_secs(config.server.heartbeat_interval_secs.max(1));
-    let timeout = Duration::from_secs(config.server.heartbeat_timeout_secs.max(1));
+    let mut missing = HashSet::new();
     loop {
-        let ids = stats.client_tunnel_ids(&client_id).await;
+        let ids = stats.client_tunnel_ids(&client_id, tracked).await;
         info!(
             connection_id,
             client = %peer,
@@ -364,47 +386,45 @@ where
         let (opcode, ack_ids) = tokio::time::timeout(timeout, read_heartbeat(stream))
             .await
             .map_err(|_| AppError::Boxed(format!("heartbeat ack timed out from {peer}")))??;
+        if opcode_is_close(opcode) {
+            return Ok(());
+        }
         if !crate::tunnel::opcode_is_heartbeat_ack(opcode) {
             return Err(AppError::InvalidConfig(format!(
                 "invalid heartbeat ack from {peer}"
             )));
         }
-        for id in ack_ids
-            .iter()
-            .filter(|id| **id != connection_id && !ids.contains(id))
-        {
-            warn!(
-                connection_id,
-                client = %peer,
-                client_id = %client_id,
-                channel_id = *id,
-                "heartbeat reported an invalid channel id; closing that channel"
-            );
-            if !stats
-                .close_client_connection_if_exists(&client_id, *id)
-                .await
-            {
-                debug!(
-                    connection_id,
-                    client = %peer,
-                    client_id = %client_id,
-                    channel_id = *id,
-                    "heartbeat reported a channel that was already closed; ignoring"
-                );
+        if tracked {
+            // A connection may be between authentication and registration at snapshot time.
+            // Only close IDs present in both snapshots but missing from both ACKs.
+            let ack: HashSet<_> = ack_ids.into_iter().collect();
+            let absent: HashSet<_> = ids.into_iter().filter(|id| !ack.contains(id)).collect();
+            for &id in absent.intersection(&missing) {
+                if stats
+                    .close_client_connection_if_exists(&client_id, id)
+                    .await
+                {
+                    warn!(
+                        connection_id,
+                        channel_id = id,
+                        "closing server tunnel absent from two client acknowledgments"
+                    );
+                }
             }
-        }
-        if ack_ids.len() != ids.len() {
-            warn!(
-                connection_id,
-                client = %peer,
-                client_id = %client_id,
-                expected_channels = ids.len(),
-                reported_channels = ack_ids.len(),
-                "heartbeat channel list differs from server snapshot"
-            );
+            missing = absent;
         }
         stats.mark_heartbeat(connection_id).await;
-        tokio::time::sleep(interval).await;
+        // A client may retire the heartbeat long before the next snapshot is due.
+        let mut byte = [0u8; 1];
+        tokio::select! {
+            read = stream.read(&mut byte) => {
+                if read? == 0 || opcode_is_close(byte[0]) {
+                    return Ok(());
+                }
+                return Err(AppError::InvalidConfig("unexpected data between heartbeats".into()));
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
     }
 }
 
@@ -624,10 +644,8 @@ where
                 } else if opcode_is_ping(opcode) {
                     stats.touch(connection_id).await;
                     write_pong(tunnel).await?;
-                    last_activity = std::time::Instant::now();
                 } else if opcode_is_pong(opcode) {
                     stats.touch(connection_id).await;
-                    last_activity = std::time::Instant::now();
                 } else if opcode_is_close(opcode) {
                     debug!(client = %peer, "udp tunnel closed by client");
                     return Ok(());
@@ -703,19 +721,10 @@ where
                 let _ = write_close(tunnel).await;
                 return Ok(());
             }
-            _ = tokio::time::sleep(UDP_SELECT_INTERVAL) => {
-                if last_activity.elapsed() >= idle_timeout {
-                    warn!(
-                        client = %peer,
-                        idle_timeout_secs = idle_timeout.as_secs(),
-                        "udp tunnel idle timeout reached"
-                    );
-                    let _ = write_close(tunnel).await;
-                    return Ok(());
-                }
-                if last_activity.elapsed() >= UDP_HEARTBEAT_INTERVAL {
-                    write_ping(tunnel).await?;
-                }
+            _ = tokio::time::sleep(idle_timeout.saturating_sub(last_activity.elapsed())) => {
+                info!(client = %peer, "udp tunnel idle timeout reached");
+                let _ = write_close(tunnel).await;
+                return Ok(());
             }
             _ = close.notified() => {
                 let _ = write_close(tunnel).await;

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{
@@ -20,6 +21,7 @@ use crate::{config::TunnelClientConfig, tls::ClientTlsContext};
 const MAGIC: &[u8; 4] = b"RPT1";
 const VERSION_LEGACY: u8 = 1;
 const VERSION_WITH_CLIENT_ID: u8 = 2;
+const VERSION_WITH_TUNNEL_ID: u8 = 3;
 
 const OP_CONNECT: u8 = 0x10;
 const OP_UDP_ASSOCIATE: u8 = 0x11;
@@ -39,24 +41,99 @@ const STATUS_BAD_REQUEST: u8 = 0x02;
 const STATUS_CONNECT_FAILED: u8 = 0x03;
 const STATUS_RESOLVE_FAILED: u8 = 0x04;
 const STATUS_CLIENT_ID_REQUIRED: u8 = 0x05;
-const IDLE_TUNNEL_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const IDLE_TUNNEL_HEALTHY_FOR: Duration = Duration::from_secs(45);
-const POOL_MAINTENANCE_INTERVAL_FAST: Duration = Duration::from_secs(1);
-const POOL_MAINTENANCE_INTERVAL_SLOW: Duration = Duration::from_secs(30);
-const POOL_IDLE_CLOSE_AFTER: Duration = Duration::from_secs(5 * 60);
-const HEARTBEAT_IDLE_GRACE: Duration = Duration::from_secs(5 * 60);
-const TUNNEL_TCP_KEEPALIVE_SECS: u64 = 300;
-const MAINTENANCE_SWEEP_BATCH: usize = 8;
-const MAX_STALE_TUNNELS_PER_ACQUIRE: usize = 2;
 const MAX_REFILL_BACKOFF: Duration = Duration::from_secs(30);
 
+// Only compare IDs issued by the server. Local log IDs have a different lifetime.
+#[derive(Default)]
+struct LiveTunnels {
+    version: tokio::sync::OnceCell<u8>,
+    entries: StdMutex<HashMap<u64, watch::Sender<bool>>>,
+}
+
+struct Registration {
+    id: u64,
+    live: Arc<LiveTunnels>,
+    closed: watch::Receiver<bool>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut entries = self.live.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries
+            .get(&self.id)
+            .is_some_and(|tx| tx.subscribe().same_channel(&self.closed))
+        {
+            entries.remove(&self.id);
+        }
+    }
+}
+
+impl LiveTunnels {
+    fn register(self: &Arc<Self>, id: u64) -> Registration {
+        let (tx, closed) = watch::channel(false);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = entries.insert(id, tx) {
+            old.send_replace(true);
+        }
+        Registration {
+            id,
+            live: self.clone(),
+            closed,
+        }
+    }
+
+    fn reconcile(&self, remote: &[u64], missing: &mut HashSet<u64>, notify: &Notify) -> Vec<u64> {
+        let remote: HashSet<_> = remote.iter().copied().collect();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut absent = HashSet::new();
+        let mut ack = Vec::new();
+        for (&id, close) in entries.iter() {
+            if *close.borrow() {
+                continue;
+            }
+            if remote.contains(&id) {
+                ack.push(id);
+            } else if missing.contains(&id) {
+                close.send_replace(true);
+                notify.notify_waiters();
+                warn!(id, "closing local tunnel absent from two server snapshots");
+            } else {
+                absent.insert(id);
+            }
+        }
+        *missing = absent;
+        ack
+    }
+}
+
+#[test]
+fn heartbeat_reconciles_only_current_registrations_after_two_misses() {
+    let live = Arc::new(LiveTunnels::default());
+    let notify = Notify::new();
+    let mut missing = HashSet::new();
+    let active = live.register(11);
+    let lost = live.register(12);
+    assert_eq!(live.reconcile(&[11, 13], &mut missing, &notify), [11]);
+    assert!(!*lost.closed.borrow());
+    live.reconcile(&[11, 12], &mut missing, &notify);
+    live.reconcile(&[11], &mut missing, &notify);
+    assert!(!*lost.closed.borrow());
+    live.reconcile(&[11], &mut missing, &notify);
+    assert!(*lost.closed.borrow());
+    assert!(!*active.closed.borrow());
+    let replacement = live.register(12);
+    drop(lost);
+    drop(active);
+    assert_eq!(live.reconcile(&[11, 12], &mut missing, &notify), [12]);
+    assert!(!*replacement.closed.borrow());
+}
+
 struct IdleTunnel {
+    registration: Option<Registration>,
     tunnel_id: u64,
     stream: TunnelStream,
-    // Wall clock on purpose: `Instant` (CLOCK_MONOTONIC) stops while an Android
-    // device is suspended, so a tunnel idle across a long sleep would look fresh
-    // and be reused without a probe even though NAT/server may have dropped it.
-    verified_at: SystemTime,
+    // Count time spent suspended on Android when expiring unused reserves.
+    created_at: SystemTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -109,6 +186,7 @@ impl OnDemandPhase {
 
 #[derive(Clone)]
 pub struct TunnelPool {
+    live: Arc<LiveTunnels>,
     server_addr: SocketAddr,
     shared_secret: Arc<str>,
     client_id: Arc<str>,
@@ -126,7 +204,9 @@ pub struct TunnelPool {
     refill_state: Arc<Mutex<RefillState>>,
     tls: Option<ClientTlsContext>,
     pool_idle_timeout: Duration,
+    pub(crate) tunnel_idle: Duration,
     heartbeat_idle_grace: Duration,
+    heartbeat_interval_secs: Arc<AtomicU64>,
     on_demand_phase: Arc<AtomicU8>,
     phase_lock: Arc<StdMutex<()>>,
     heartbeat_enabled_tx: watch::Sender<bool>,
@@ -139,9 +219,16 @@ impl<T> TunnelIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 pub type TunnelStream = Box<dyn TunnelIo>;
 
 pub struct TunnelLease {
+    registration: Option<Registration>,
     inner: TunnelStream,
     id: u64,
     from_pool: bool,
+    activity: Activity,
+    track_io: bool,
+}
+
+// A pending acquire also keeps the heartbeat alive, including during cancellation.
+struct Activity {
     active: Arc<AtomicUsize>,
     last_traffic_unix_ms: Arc<AtomicU64>,
     state_notify: Arc<Notify>,
@@ -159,6 +246,7 @@ impl TunnelPool {
         config: &TunnelClientConfig,
         tls: Option<ClientTlsContext>,
     ) -> Result<Self, AppError> {
+        config.validate_timers()?;
         let server_addr = config.server_addr.parse::<SocketAddr>().map_err(|_| {
             AppError::InvalidConfig("client.server_addr must be host:port".to_string())
         })?;
@@ -168,13 +256,18 @@ impl TunnelPool {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .map(|secs| Duration::from_secs(secs.max(1)))
-            .unwrap_or(POOL_IDLE_CLOSE_AFTER);
+            .unwrap_or(Duration::from_secs(config.tunnel_idle_secs));
         let heartbeat_idle_grace = std::env::var("RAMA_PROXY_HEARTBEAT_IDLE_GRACE_SECS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .map(Duration::from_secs)
-            .unwrap_or(HEARTBEAT_IDLE_GRACE);
+            .unwrap_or(Duration::from_secs(config.heartbeat_grace_secs));
+        let live = Arc::new(LiveTunnels::default());
+        if config.heartbeat_interval_secs == 0 {
+            let _ = live.version.set(VERSION_WITH_CLIENT_ID);
+        }
         Ok(Self {
+            live,
             server_addr,
             shared_secret: Arc::<str>::from(config.shared_secret.clone()),
             client_id: Arc::<str>::from(resolve_client_id(&config.client_id)),
@@ -192,7 +285,9 @@ impl TunnelPool {
             refill_state: Arc::new(Mutex::new(RefillState::default())),
             tls,
             pool_idle_timeout,
+            tunnel_idle: Duration::from_secs(config.tunnel_idle_secs),
             heartbeat_idle_grace,
+            heartbeat_interval_secs: Arc::new(AtomicU64::new(config.heartbeat_interval_secs)),
             on_demand_phase: Arc::new(AtomicU8::new(OnDemandPhase::Dormant as u8)),
             phase_lock: Arc::new(StdMutex::new(())),
             heartbeat_enabled_tx,
@@ -222,7 +317,7 @@ impl TunnelPool {
         });
     }
 
-    fn wake_on_request(&self) {
+    fn wake_on_request(&self) -> Activity {
         let _guard = self
             .phase_lock
             .lock()
@@ -240,120 +335,62 @@ impl TunnelPool {
                 "on-demand request received; waking tunnel pool and heartbeat"
             );
         }
-        // Always notify so any active idle/grace timer resets from this request.
+        self.active.fetch_add(1, Ordering::SeqCst);
         self.state_notify.notify_waiters();
+        Activity {
+            active: self.active.clone(),
+            last_traffic_unix_ms: self.last_traffic_unix_ms.clone(),
+            state_notify: self.state_notify.clone(),
+        }
     }
 
-    async fn drain_all_idle_tunnels(&self) -> usize {
-        let mut drained_tunnels = Vec::new();
-        {
-            let mut idle_rx = self.idle_rx.lock().await;
-            while let Ok(tunnel) = idle_rx.try_recv() {
-                drained_tunnels.push(tunnel);
-            }
-        }
-        {
-            let mut refill_state = self.refill_state.lock().await;
-            refill_state.next_allowed_at = None;
-            refill_state.cooldown_logged_for = None;
-        }
-        let closed = drained_tunnels.len();
-        for mut tunnel in drained_tunnels {
-            let _ = tokio::time::timeout(Duration::from_millis(500), tunnel.stream.shutdown()).await;
-        }
-        closed
-    }
-
-    async fn advance_on_demand_phase(&self) {
-        enum Transition {
-            None,
-            ToHeartbeatGrace,
-            ToDormant { drain_pool: bool },
-        }
-
-        let transition = {
-            let _guard = self
-                .phase_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.active.load(Ordering::Relaxed) > 0 {
-                let prev = OnDemandPhase::from_u8(
-                    self.on_demand_phase
-                        .swap(OnDemandPhase::Active as u8, Ordering::AcqRel),
-                );
-                if prev != OnDemandPhase::Active {
-                    self.set_heartbeat_enabled(true);
+    fn maintenance_delay(
+        &self,
+        grace_started: &mut Instant,
+        next_check: Option<Duration>,
+    ) -> Option<Duration> {
+        let _guard = self.phase_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let interval = self.heartbeat_interval_secs.load(Ordering::Relaxed);
+        let grace = self
+            .heartbeat_idle_grace
+            .max(Duration::from_secs(interval.saturating_mul(2)));
+        match self.phase() {
+            OnDemandPhase::Dormant => return None,
+            OnDemandPhase::Active => {
+                if self.active.load(Ordering::SeqCst) != 0
+                    || self.connecting.load(Ordering::SeqCst) != 0
+                    || self.idle_len() != 0
+                {
+                    return next_check;
                 }
-                Transition::None
-            } else {
-                let last_ms = self.last_traffic_unix_ms.load(Ordering::Relaxed);
-                if last_ms == 0 {
-                    Transition::None
-                } else {
-                    let elapsed = Duration::from_millis(unix_now_millis().saturating_sub(last_ms));
-                    let total_idle_timeout = self
-                        .pool_idle_timeout
-                        .saturating_add(self.heartbeat_idle_grace);
-                    match self.phase() {
-                        OnDemandPhase::Active if elapsed >= total_idle_timeout => {
-                            self.on_demand_phase
-                                .store(OnDemandPhase::Dormant as u8, Ordering::Release);
-                            self.set_heartbeat_enabled(false);
-                            Transition::ToDormant { drain_pool: true }
-                        }
-                        OnDemandPhase::Active if elapsed >= self.pool_idle_timeout => {
-                            self.on_demand_phase.store(
-                                OnDemandPhase::HeartbeatGrace as u8,
-                                Ordering::Release,
-                            );
-                            Transition::ToHeartbeatGrace
-                        }
-                        OnDemandPhase::HeartbeatGrace if elapsed >= total_idle_timeout => {
-                            self.on_demand_phase
-                                .store(OnDemandPhase::Dormant as u8, Ordering::Release);
-                            self.set_heartbeat_enabled(false);
-                            Transition::ToDormant { drain_pool: false }
-                        }
-                        _ => Transition::None,
-                    }
-                }
-            }
-        };
-
-        match transition {
-            Transition::None => {}
-            Transition::ToHeartbeatGrace => {
-                let closed = self.drain_all_idle_tunnels().await;
+                *grace_started = Instant::now();
+                self.on_demand_phase
+                    .store(OnDemandPhase::HeartbeatGrace as u8, Ordering::Release);
                 info!(
-                    closed_tunnels = closed,
-                    grace_secs = self.heartbeat_idle_grace.as_secs(),
+                    grace_secs = grace.as_secs(),
                     "idle pool timeout reached; closing reserved tunnels and keeping heartbeat for grace period"
                 );
                 self.state_notify.notify_waiters();
             }
-            Transition::ToDormant { drain_pool } => {
-                let closed = if drain_pool {
-                    self.drain_all_idle_tunnels().await
-                } else {
-                    0
-                };
-                info!(
-                    closed_tunnels = closed,
-                    "heartbeat idle grace elapsed; entering dormant state"
-                );
-                self.state_notify.notify_waiters();
-            }
+            OnDemandPhase::HeartbeatGrace => {}
         }
+        let remaining = grace.saturating_sub(grace_started.elapsed());
+        if !remaining.is_zero() {
+            return Some(remaining);
+        }
+        self.on_demand_phase
+            .store(OnDemandPhase::Dormant as u8, Ordering::Release);
+        self.set_heartbeat_enabled(false);
+        info!("heartbeat idle grace elapsed; entering dormant state");
+        self.state_notify.notify_waiters();
+        None
     }
 
     pub fn state_notify(&self) -> Arc<Notify> {
         self.state_notify.clone()
     }
 
-    /// Called when the host OS reports a network connectivity change (e.g. Android
-    /// Wi-Fi <-> 5G switch or wakeup with restored network). Clears refill backoff,
-    /// invalidates cached idle tunnel freshness so they are probed immediately, and
-    /// wakes the maintainer to ensure a connected tunnel is ready right away while active.
+    /// Clear backoff on network changes. Only a new request may open a tunnel.
     pub async fn notify_network_available(&self) {
         if self.phase() != OnDemandPhase::Active {
             return;
@@ -363,19 +400,6 @@ impl TunnelPool {
             refill_state.consecutive_failures = 0;
             refill_state.next_allowed_at = None;
             refill_state.cooldown_logged_for = None;
-        }
-        // Expire `verified_at` on queued idle tunnels so the next sweep or acquire
-        // probes them against the new network interface before trusting them.
-        let mut drained = Vec::new();
-        {
-            let mut idle_rx = self.idle_rx.lock().await;
-            while let Ok(mut tunnel) = idle_rx.try_recv() {
-                tunnel.verified_at = UNIX_EPOCH;
-                drained.push(tunnel);
-            }
-        }
-        for tunnel in drained {
-            let _ = self.idle_tx.send(tunnel).await;
         }
         self.state_notify.notify_waiters();
     }
@@ -391,6 +415,7 @@ impl TunnelPool {
     pub fn spawn_maintainer(&self) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {
+            let mut grace_started = Instant::now();
             loop {
                 // Register the waiter before inspecting phase/timestamps so a concurrent
                 // request wakeup can never be missed while transitioning or computing sleep.
@@ -398,12 +423,8 @@ impl TunnelPool {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                this.advance_on_demand_phase().await;
-                if this.phase() == OnDemandPhase::Active {
-                    this.reap_idle_tunnels().await;
-                    this.schedule_refill().await;
-                }
-                match this.pick_maintenance_interval().await {
+                let next_check = this.reap_idle_tunnels().await;
+                match this.maintenance_delay(&mut grace_started, next_check) {
                     Some(interval) => {
                         tokio::select! {
                             _ = tokio::time::sleep(interval) => {}
@@ -416,72 +437,6 @@ impl TunnelPool {
                 }
             }
         })
-    }
-
-    /// Chooses the next maintenance sleep duration based on pool state so the
-    /// maintainer backs off when everything is healthy and parks completely when dormant.
-    async fn pick_maintenance_interval(&self) -> Option<Duration> {
-        match self.phase() {
-            OnDemandPhase::Dormant => return None,
-            OnDemandPhase::HeartbeatGrace => {
-                let last_ms = self.last_traffic_unix_ms.load(Ordering::Relaxed);
-                let elapsed = Duration::from_millis(unix_now_millis().saturating_sub(last_ms));
-                let total = self
-                    .pool_idle_timeout
-                    .saturating_add(self.heartbeat_idle_grace);
-                return Some(
-                    total
-                        .saturating_sub(elapsed)
-                        .max(Duration::from_millis(50)),
-                );
-            }
-            OnDemandPhase::Active => {}
-        }
-
-        let idle = self.idle_len();
-        let inspecting = self.inspecting_idle.load(Ordering::Relaxed);
-        let connecting = self.connecting.load(Ordering::Relaxed);
-        let in_flight = inspecting.saturating_add(connecting);
-        let target = self.effective_warm_target();
-
-        // If refill is backing off, honor the backoff cooldown
-        let mut interval = {
-            let refill_state = self.refill_state.lock().await;
-            refill_state
-                .next_allowed_at
-                .and_then(|next_allowed_at| {
-                    let now = Instant::now();
-                    (next_allowed_at > now).then(|| {
-                        next_allowed_at
-                            .duration_since(now)
-                            .clamp(POOL_MAINTENANCE_INTERVAL_FAST, POOL_MAINTENANCE_INTERVAL_SLOW)
-                    })
-                })
-        };
-
-        if interval.is_none() {
-            // Pool is below the effective warm target or refills/probes are running — stay fast.
-            if idle.saturating_add(in_flight) < target || in_flight > 0 {
-                interval = Some(POOL_MAINTENANCE_INTERVAL_FAST);
-            } else {
-                interval = Some(POOL_MAINTENANCE_INTERVAL_SLOW);
-            }
-        }
-
-        let mut interval = interval.expect("maintenance interval should be computed");
-        if self.active.load(Ordering::Relaxed) == 0 {
-            let last_ms = self.last_traffic_unix_ms.load(Ordering::Relaxed);
-            if last_ms > 0 {
-                let elapsed = Duration::from_millis(unix_now_millis().saturating_sub(last_ms));
-                let remaining = self
-                    .pool_idle_timeout
-                    .saturating_sub(elapsed)
-                    .max(Duration::from_millis(50));
-                interval = interval.min(remaining);
-            }
-        }
-
-        Some(interval)
     }
 
     pub fn idle_len(&self) -> usize {
@@ -587,6 +542,7 @@ impl TunnelPool {
     fn spawn_fill_one(&self) {
         let tunnel_id = self.allocate_tunnel_id();
         let sender = self.idle_tx.clone();
+        let live = self.live.clone();
         let server_addr = self.server_addr;
         let shared_secret = self.shared_secret.clone();
         let client_id = self.client_id.clone();
@@ -624,10 +580,12 @@ impl TunnelPool {
                 tls,
                 tunnel_id,
                 "warm-refill",
+                &live,
             )
             .await;
             match result {
-                Ok(stream) => {
+                Ok((stream, id)) => {
+                    let registration = id.map(|id| live.register(id));
                     reset_refill_backoff(&refill_state).await;
                     if OnDemandPhase::from_u8(on_demand_phase.load(Ordering::Acquire))
                         != OnDemandPhase::Active
@@ -639,7 +597,7 @@ impl TunnelPool {
                             "discarding late warm-refill tunnel after leaving active phase"
                         );
                     } else if sender
-                        .send(IdleTunnel::new(tunnel_id, stream))
+                        .send(IdleTunnel::new(tunnel_id, stream, registration))
                         .await
                         .is_err()
                     {
@@ -677,29 +635,17 @@ impl TunnelPool {
         });
     }
 
-    fn record_traffic_start(&self) {
-        self.last_traffic_unix_ms
-            .store(unix_now_millis(), Ordering::Relaxed);
-        self.active.fetch_add(1, Ordering::SeqCst);
-        self.state_notify.notify_waiters();
-    }
-
-    /// Upper bound for a single [`TunnelPool::acquire`] call: one cold dial plus
-    /// the probes that may be spent discarding stale idle tunnels on the way.
     pub fn acquire_budget(&self) -> Duration {
-        self.connect_timeout
-            + IDLE_TUNNEL_PROBE_TIMEOUT * (MAX_STALE_TUNNELS_PER_ACQUIRE as u32 + 1)
-    }
-
-    /// Upper bound for [`TunnelPool::acquire_fresh`], which skips idle probing
-    /// and performs a single cold dial bounded by `connect_timeout`.
-    pub fn fresh_acquire_budget(&self) -> Duration {
         self.connect_timeout + Duration::from_secs(1)
     }
 
+    pub(crate) async fn record_stale_tunnel(&self) {
+        let mut state = self.refill_state.lock().await;
+        state.reaped_stale_total = state.reaped_stale_total.saturating_add(1);
+    }
+
     pub async fn acquire(&self) -> Result<TunnelLease, AppError> {
-        self.wake_on_request();
-        let mut stale_count = 0usize;
+        let activity = self.wake_on_request();
         loop {
             let next_idle = {
                 let mut idle_rx = self.idle_rx.lock().await;
@@ -709,57 +655,28 @@ impl TunnelPool {
                 break;
             };
 
-            if idle_tunnel
-                .verified_at
-                .elapsed()
-                .map_or(true, |age| age >= IDLE_TUNNEL_HEALTHY_FOR)
+            if idle_tunnel.is_closed()
+                || idle_tunnel.created_at.elapsed().unwrap_or_default() >= self.pool_idle_timeout
             {
-                match probe_idle_tunnel(&mut idle_tunnel.stream).await {
-                    Ok(()) => {
-                        idle_tunnel.verified_at = SystemTime::now();
-                    }
-                    Err(err) => {
-                        stale_count += 1;
-                        record_stale_tunnel(&self.refill_state).await;
-                        warn!(
-                            tunnel_id = idle_tunnel.tunnel_id,
-                            stale_count,
-                            max_stale = MAX_STALE_TUNNELS_PER_ACQUIRE,
-                            error = %err,
-                            "discarding stale idle tunnel during acquire"
-                        );
-                        self.schedule_refill().await;
-                        if stale_count >= MAX_STALE_TUNNELS_PER_ACQUIRE {
-                            warn!(
-                                stale_count,
-                                max_stale = MAX_STALE_TUNNELS_PER_ACQUIRE,
-                                "too many stale idle tunnels during acquire; falling back to fresh tunnel"
-                            );
-                            break;
-                        }
-                        continue;
-                    }
-                }
+                idle_tunnel.close().await;
+                continue;
             }
-
-            let idle_remaining = self.idle_len().saturating_sub(1);
             debug!(
                 tunnel_id = idle_tunnel.tunnel_id,
-                idle_remaining, "reusing verified pooled tunnel"
+                idle_remaining = self.idle_len(), "reusing pooled tunnel"
             );
-            self.record_traffic_start();
             self.schedule_refill().await;
             return Ok(TunnelLease {
+                registration: idle_tunnel.registration,
                 inner: idle_tunnel.stream,
                 id: idle_tunnel.tunnel_id,
                 from_pool: true,
-                active: self.active.clone(),
-                last_traffic_unix_ms: self.last_traffic_unix_ms.clone(),
-                state_notify: self.state_notify.clone(),
+                activity,
+                track_io: true,
             });
         }
 
-        self.acquire_fresh().await
+        self.dial_fresh(activity).await
     }
 
     /// Dials a brand new tunnel, bypassing the idle pool entirely.
@@ -768,6 +685,10 @@ impl TunnelPool {
     /// a CONNECT: on a lossy path a "warm" tunnel can be silently dead while
     /// still looking fresh to the pool, and only a fresh dial recovers.
     pub async fn acquire_fresh(&self) -> Result<TunnelLease, AppError> {
+        self.dial_fresh(self.wake_on_request()).await
+    }
+
+    async fn dial_fresh(&self, activity: Activity) -> Result<TunnelLease, AppError> {
         self.schedule_refill().await;
         let tunnel_id = self.allocate_tunnel_id();
         info!(
@@ -776,7 +697,7 @@ impl TunnelPool {
             client_id = %self.client_id,
             "pool is empty; creating fresh tunnel during acquire fallback"
         );
-        let stream = match connect_idle_tunnel(
+        let (stream, id) = match connect_idle_tunnel(
             self.server_addr,
             &self.shared_secret,
             &self.client_id,
@@ -784,6 +705,7 @@ impl TunnelPool {
             self.tls.clone(),
             tunnel_id,
             "acquire-fallback",
+            &self.live,
         )
         .await
         {
@@ -820,83 +742,66 @@ impl TunnelPool {
                 return Err(err);
             }
         };
-        self.record_traffic_start();
         Ok(TunnelLease {
+            registration: id.map(|id| self.live.register(id)),
             inner: stream,
             id: tunnel_id,
             from_pool: false,
-            active: self.active.clone(),
-            last_traffic_unix_ms: self.last_traffic_unix_ms.clone(),
-            state_notify: self.state_notify.clone(),
+            activity,
+            track_io: true,
         })
     }
 
-    async fn reap_idle_tunnels(&self) {
-        let mut drained = Vec::with_capacity(MAINTENANCE_SWEEP_BATCH);
-        let mut dropped_stale = 0usize;
-        {
-            let mut idle_rx = self.idle_rx.lock().await;
-            for _ in 0..MAINTENANCE_SWEEP_BATCH {
-                match idle_rx.try_recv() {
-                    Ok(idle_tunnel) => drained.push(idle_tunnel),
-                    Err(_) => break,
-                }
-            }
-        }
-        self.inspecting_idle
-            .fetch_add(drained.len(), Ordering::SeqCst);
-
-        for mut idle_tunnel in drained {
-            if idle_tunnel
-                .verified_at
-                .elapsed()
-                .is_ok_and(|age| age < IDLE_TUNNEL_HEALTHY_FOR)
-            {
-                self.return_idle_tunnel(idle_tunnel).await;
-                continue;
-            }
-
-            match probe_idle_tunnel(&mut idle_tunnel.stream).await {
-                Ok(()) => {
-                    idle_tunnel.verified_at = SystemTime::now();
-                    debug!(
-                        tunnel_id = idle_tunnel.tunnel_id,
-                        "idle tunnel probe succeeded"
-                    );
-                    self.return_idle_tunnel(idle_tunnel).await;
-                }
-                Err(err) => {
-                    dropped_stale = dropped_stale.saturating_add(1);
-                    record_stale_tunnel(&self.refill_state).await;
+    // Only acquire may refill. Wake at the next expiry without probing the network.
+    async fn reap_idle_tunnels(&self) -> Option<Duration> {
+        let mut next = None;
+        let started = Instant::now();
+        for _ in 0..self.idle_len() {
+            let mut idle = {
+                let mut rx = self.idle_rx.lock().await;
+                self.inspecting_idle.fetch_add(1, Ordering::SeqCst);
+                let Ok(idle) = rx.try_recv() else {
                     self.inspecting_idle.fetch_sub(1, Ordering::SeqCst);
-                    warn!(
-                        tunnel_id = idle_tunnel.tunnel_id,
-                        error = %err,
-                        "discarding stale idle tunnel during maintenance"
-                    );
-                }
+                    break;
+                };
+                idle
+            };
+            let age = idle.created_at.elapsed().unwrap_or_default();
+            let keep = !idle.is_closed() && age < self.pool_idle_timeout;
+            if keep {
+                let due = started.elapsed().saturating_add(self.pool_idle_timeout - age);
+                next = Some(next.map_or(due, |prev: Duration| prev.min(due)));
+                let _ = self.idle_tx.try_send(idle);
+            } else {
+                info!(tunnel_id = idle.tunnel_id, "expired reserved tunnel");
+                idle.close().await;
+            }
+            self.inspecting_idle.fetch_sub(1, Ordering::SeqCst);
+            if !keep {
+                self.state_notify.notify_waiters();
             }
         }
-
-        if dropped_stale > 0 {
-            self.schedule_refill().await;
-        }
-    }
-
-    async fn return_idle_tunnel(&self, idle_tunnel: IdleTunnel) {
-        if self.idle_tx.send(idle_tunnel).await.is_err() {
-            warn!("tunnel pool receiver dropped while requeueing idle tunnel");
-        }
-        self.inspecting_idle.fetch_sub(1, Ordering::SeqCst);
+        next.map(|due| due.saturating_sub(started.elapsed()))
     }
 }
 
 impl IdleTunnel {
-    fn new(tunnel_id: u64, stream: TunnelStream) -> Self {
+    async fn close(&mut self) {
+        close_tunnel(&mut self.stream, self.registration.is_some()).await;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_some_and(|r| *r.closed.borrow())
+    }
+
+    fn new(tunnel_id: u64, stream: TunnelStream, registration: Option<Registration>) -> Self {
         Self {
+            registration,
             tunnel_id,
             stream,
-            verified_at: SystemTime::now(),
+            created_at: SystemTime::now(),
         }
     }
 }
@@ -916,23 +821,18 @@ impl Default for RefillState {
     }
 }
 
-async fn probe_idle_tunnel(stream: &mut TunnelStream) -> Result<(), AppError> {
-    tokio::time::timeout(IDLE_TUNNEL_PROBE_TIMEOUT, async {
-        write_ping(stream).await?;
-        let opcode = read_opcode(stream).await?;
-        if opcode_is_pong(opcode) {
-            Ok(())
-        } else {
-            Err(AppError::InvalidConfig(format!(
-                "unexpected opcode while probing idle tunnel: {opcode}"
-            )))
-        }
-    })
-    .await
-    .map_err(|_| AppError::InvalidConfig("idle tunnel probe timed out".to_string()))?
-}
-
 impl TunnelLease {
+    pub(crate) fn closed_by_heartbeat(&self) -> impl Future<Output = ()> + use<> {
+        let closed = self.registration.as_ref().map(|r| r.closed.clone());
+        async move {
+            if let Some(mut closed) = closed {
+                let _ = closed.wait_for(|v| *v).await;
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
     pub(crate) fn log_context(&self) -> (u64, &'static str) {
         (self.id, if self.from_pool { "warm" } else { "cold" })
     }
@@ -944,13 +844,19 @@ impl TunnelLease {
         self.from_pool
     }
 
-    fn touch_traffic(&self) {
-        self.last_traffic_unix_ms
+    // A UDP tunnel also carries PING/PONG. Its relay records only datagrams.
+    pub(crate) fn use_udp_framing(&mut self) {
+        self.track_io = false;
+    }
+
+    pub(crate) fn touch_traffic(&self) {
+        self.activity
+            .last_traffic_unix_ms
             .store(unix_now_millis(), Ordering::Relaxed);
     }
 }
 
-impl Drop for TunnelLease {
+impl Drop for Activity {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::SeqCst);
         self.state_notify.notify_waiters();
@@ -965,7 +871,7 @@ impl AsyncRead for TunnelLease {
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
-        if matches!(&poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+        if self.track_io && matches!(&poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
             self.touch_traffic();
         }
         poll
@@ -979,7 +885,7 @@ impl AsyncWrite for TunnelLease {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
-        if matches!(&poll, Poll::Ready(Ok(n)) if *n > 0) {
+        if self.track_io && matches!(&poll, Poll::Ready(Ok(n)) if *n > 0) {
             self.touch_traffic();
         }
         poll
@@ -1002,6 +908,69 @@ async fn connect_idle_tunnel(
     tls: Option<ClientTlsContext>,
     tunnel_id: u64,
     purpose: &'static str,
+    live: &LiveTunnels,
+) -> Result<(TunnelStream, Option<u64>), AppError> {
+    let started = Instant::now();
+    loop {
+        let remaining = connect_timeout.saturating_sub(started.elapsed());
+        let mut stream =
+            dial_tunnel(server_addr, remaining, tls.clone(), tunnel_id, purpose).await?;
+        let mut probed = false;
+        let auth = async {
+            // Only one dial negotiates. Other sockets can pipeline the V3 header
+            // and credentials once support is known. Never retry an auth failure.
+            let &version = live
+                .version
+                .get_or_try_init(|| async {
+                    probed = true;
+                    stream.write_all(MAGIC).await?;
+                    stream.write_u8(VERSION_WITH_TUNNEL_ID).await?;
+                    stream.flush().await?;
+                    match stream.read_u8().await? {
+                        STATUS_BAD_REQUEST => Ok(VERSION_WITH_CLIENT_ID),
+                        STATUS_OK => Ok(VERSION_WITH_TUNNEL_ID),
+                        _ => Err(AppError::InvalidConfig("invalid version response".into())),
+                    }
+                })
+                .await?;
+            if version == VERSION_WITH_CLIENT_ID {
+                if !probed {
+                    client_handshake(&mut stream, shared_secret, client_id).await?;
+                }
+                return Ok(None);
+            }
+            if !probed {
+                stream.write_all(MAGIC).await?;
+                stream.write_u8(VERSION_WITH_TUNNEL_ID).await?;
+            }
+            write_string(&mut stream, shared_secret).await?;
+            write_string(&mut stream, client_id).await?;
+            stream.flush().await?;
+            if !probed && stream.read_u8().await? != STATUS_OK {
+                return Err(AppError::InvalidConfig("tunnel version rejected".into()));
+            }
+            read_auth_status(&mut stream).await?;
+            Ok(Some(stream.read_u64().await?))
+        };
+        let id = tokio::time::timeout(connect_timeout.saturating_sub(started.elapsed()), auth)
+            .await
+            .map_err(|_| {
+                AppError::InvalidConfig("client tunnel auth handshake timed out".into())
+            })??;
+        if probed && id.is_none() {
+            continue;
+        }
+        info!(tunnel_id, purpose, server = %server_addr, total_ms = started.elapsed().as_millis(), "Rama tunnel ready");
+        return Ok((stream, id));
+    }
+}
+
+async fn dial_tunnel(
+    server_addr: SocketAddr,
+    connect_timeout: Duration,
+    tls: Option<ClientTlsContext>,
+    tunnel_id: u64,
+    purpose: &'static str,
 ) -> Result<TunnelStream, AppError> {
     debug!(
         tunnel_id,
@@ -1020,13 +989,8 @@ async fn connect_idle_tunnel(
         })?;
     let tcp_ms = started.elapsed().as_millis() as u64;
     stream.set_nodelay(true)?;
-    let socket = socket2::SockRef::from(&stream);
-    let keepalive =
-        socket2::TcpKeepalive::new().with_time(Duration::from_secs(TUNNEL_TCP_KEEPALIVE_SECS));
-    let _ = socket.set_tcp_keepalive(&keepalive);
-
     let tls_started = Instant::now();
-    let (mut stream, tls_ms): (TunnelStream, u64) = match tls {
+    let (stream, tls_ms): (TunnelStream, u64) = match tls {
         Some(tls) => {
             let remaining = connect_timeout.saturating_sub(started.elapsed());
             let result = tokio::time::timeout(
@@ -1053,55 +1017,55 @@ async fn connect_idle_tunnel(
         }
         None => (Box::new(stream), 0),
     };
-    let auth_started = Instant::now();
-    let remaining = connect_timeout.saturating_sub(started.elapsed());
-    let auth_result = tokio::time::timeout(
-        remaining,
-        client_handshake(&mut stream, shared_secret, client_id),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(AppError::InvalidConfig(
-            "client tunnel auth handshake timed out".to_string(),
-        ))
-    });
-    let auth_ms = auth_started.elapsed().as_millis() as u64;
-    auth_result.inspect_err(|err| {
-        warn!(tunnel_id, purpose, stage = "auth", elapsed_ms = auth_ms, error = %err, "Rama tunnel setup failed");
-    })?;
-    info!(
-        tunnel_id,
-        purpose,
-        server = %server_addr,
-        tcp_ms,
-        tls_ms,
-        auth_ms,
-        total_ms = started.elapsed().as_millis() as u64,
-        "Rama tunnel ready"
-    );
+    debug!(tunnel_id, purpose, tcp_ms, tls_ms, "tunnel transport ready");
     Ok(stream)
 }
 
-pub async fn run_heartbeat(
-    server_addr: SocketAddr,
-    shared_secret: &str,
-    client_id: &str,
-    connect_timeout: Duration,
-    tls: Option<ClientTlsContext>,
+async fn close_tunnel(stream: &mut TunnelStream, tracked: bool) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        if tracked {
+            let _ = write_close(stream).await;
+        }
+        let _ = stream.shutdown().await;
+    })
+    .await;
+}
+
+pub(crate) async fn run_heartbeat(
+    pool: &TunnelPool,
     heartbeat_id: u64,
-    read_timeout: Duration,
+    interval_secs: u64,
+    timeout_secs: u64,
+    enabled: &mut watch::Receiver<bool>,
 ) -> Result<(), AppError> {
-    let mut stream = connect_idle_tunnel(
-        server_addr,
-        shared_secret,
-        client_id,
-        connect_timeout,
-        tls,
-        heartbeat_id,
-        "heartbeat",
-    )
-    .await?;
-    write_heartbeat_open(&mut stream).await?;
+    let server_addr = pool.server_addr;
+    let client_id = pool.client_id.as_ref();
+    let (mut stream, control_id) = tokio::select! {
+        _ = enabled.wait_for(|active| !*active) => return Ok(()),
+        result = connect_idle_tunnel(
+            server_addr, &pool.shared_secret, client_id, pool.connect_timeout,
+            pool.tls.clone(), heartbeat_id, "heartbeat", &pool.live,
+        ) => result?,
+    };
+    let mut missing = HashSet::new();
+    let interval_secs = if control_id.is_some() {
+        stream.write_u8(OP_HEARTBEAT_OPEN).await?;
+        stream.write_u64(interval_secs).await?;
+        stream.flush().await?;
+        let effective = tokio::time::timeout(pool.connect_timeout, stream.read_u64())
+            .await
+            .map_err(|_| {
+                AppError::InvalidConfig("heartbeat interval negotiation timed out".into())
+            })??;
+        pool.heartbeat_interval_secs
+            .store(effective, Ordering::Relaxed);
+        pool.state_notify.notify_waiters();
+        effective
+    } else {
+        write_heartbeat_open(&mut stream).await?;
+        interval_secs
+    };
+    let read_timeout = Duration::from_secs(interval_secs.saturating_add(timeout_secs.max(1)));
     info!(
         heartbeat_id,
         server_addr = %server_addr,
@@ -1110,15 +1074,25 @@ pub async fn run_heartbeat(
         "heartbeat channel established"
     );
     loop {
-        let (_, ids) = tokio::time::timeout(read_timeout, read_heartbeat(&mut stream))
-            .await
-            .map_err(|_| {
-                AppError::InvalidConfig(format!(
-                    "heartbeat read timed out after {} seconds",
-                    read_timeout.as_secs()
-                ))
-            })??;
-        write_heartbeat_ack(&mut stream, &ids).await?;
+        let (opcode, ids) = tokio::select! {
+            _ = enabled.wait_for(|active| !*active) => break,
+            result = tokio::time::timeout(read_timeout, read_heartbeat(&mut stream)) => {
+                result.map_err(|_| AppError::InvalidConfig(format!(
+                    "heartbeat read timed out after {} seconds", read_timeout.as_secs()
+                )))??
+            }
+        };
+        if opcode != OP_HEARTBEAT {
+            return Err(AppError::InvalidConfig(
+                "expected heartbeat snapshot".into(),
+            ));
+        }
+        if control_id.is_some() {
+            let ack = pool.live.reconcile(&ids, &mut missing, &pool.state_notify);
+            write_heartbeat_ack(&mut stream, &ack).await?;
+        } else {
+            write_heartbeat_ack(&mut stream, &ids).await?;
+        }
         debug!(
             heartbeat_id,
             tunnel_count = ids.len(),
@@ -1126,6 +1100,8 @@ pub async fn run_heartbeat(
             "heartbeat tunnel snapshot received"
         );
     }
+    close_tunnel(&mut stream, control_id.is_some()).await;
+    Ok(())
 }
 
 pub async fn client_handshake<S>(
@@ -1142,6 +1118,10 @@ where
     write_string(stream, client_id).await?;
     stream.flush().await?;
 
+    read_auth_status(stream).await
+}
+
+async fn read_auth_status<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(), AppError> {
     let status = stream.read_u8().await?;
     match status {
         STATUS_OK => Ok(()),
@@ -1161,7 +1141,8 @@ pub async fn server_handshake<S>(
     stream: &mut S,
     shared_secret: &str,
     require_client_id: bool,
-) -> Result<String, AppError>
+    connection_id: u64,
+) -> Result<(String, bool), AppError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1172,7 +1153,10 @@ where
         return Err(AppError::InvalidConfig("invalid tunnel magic".to_string()));
     }
     let version = stream.read_u8().await?;
-    if version != VERSION_LEGACY && version != VERSION_WITH_CLIENT_ID {
+    if version == VERSION_WITH_TUNNEL_ID {
+        stream.write_u8(STATUS_OK).await?;
+        stream.flush().await?;
+    } else if version != VERSION_LEGACY && version != VERSION_WITH_CLIENT_ID {
         stream.write_u8(STATUS_BAD_REQUEST).await?;
         return Err(AppError::InvalidConfig(format!(
             "unsupported tunnel version: {version}"
@@ -1185,7 +1169,7 @@ where
             "invalid tunnel shared secret".to_string(),
         ));
     }
-    let client_id = if version == VERSION_WITH_CLIENT_ID {
+    let client_id = if version != VERSION_LEGACY {
         read_string(stream).await?
     } else {
         String::new()
@@ -1198,8 +1182,11 @@ where
         ));
     }
     stream.write_u8(STATUS_OK).await?;
+    if version == VERSION_WITH_TUNNEL_ID {
+        stream.write_u64(connection_id).await?;
+    }
     stream.flush().await?;
-    Ok(client_id)
+    Ok((client_id, version == VERSION_WITH_TUNNEL_ID))
 }
 
 pub fn resolve_client_id(configured: &str) -> String {
@@ -1292,15 +1279,6 @@ where
     }
 }
 
-pub async fn write_ping<W>(writer: &mut W) -> Result<(), AppError>
-where
-    W: AsyncWrite + Unpin,
-{
-    writer.write_u8(OP_PING).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
 pub async fn write_pong<W>(writer: &mut W) -> Result<(), AppError>
 where
     W: AsyncWrite + Unpin,
@@ -1337,6 +1315,9 @@ where
     R: AsyncRead + Unpin,
 {
     let opcode = reader.read_u8().await?;
+    if opcode_is_close(opcode) {
+        return Ok((opcode, Vec::new()));
+    }
     if !opcode_is_heartbeat(opcode) && !opcode_is_heartbeat_ack(opcode) {
         return Err(AppError::InvalidConfig(format!(
             "unexpected heartbeat opcode: {opcode}"
@@ -1525,11 +1506,6 @@ async fn register_refill_failure(
     refill_state.next_allowed_at = Some(Instant::now() + backoff);
     refill_state.cooldown_logged_for = None;
     (refill_state.consecutive_failures, backoff.as_secs())
-}
-
-async fn record_stale_tunnel(refill_state: &Arc<Mutex<RefillState>>) {
-    let mut refill_state = refill_state.lock().await;
-    refill_state.reaped_stale_total = refill_state.reaped_stale_total.saturating_add(1);
 }
 
 fn compute_refill_backoff(consecutive_failures: usize) -> Duration {
